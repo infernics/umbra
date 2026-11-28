@@ -173,7 +173,8 @@ class NoteEditorTextLogicTest {
     @Test
     fun checklistOverlayParserKeepsCheckedStateForEachLine() {
         val text = NOTE_CHECKBOX_EMPTY + "One\n" + NOTE_CHECKBOX_DONE + "Two"
-        assertEquals(listOf(0 to false, (NOTE_CHECKBOX_EMPTY.length + 1) to true), checklistMarkerLineStarts(text))
+        val secondMarkerStart = NOTE_CHECKBOX_EMPTY.length + "One\n".length
+        assertEquals(listOf(0 to false, secondMarkerStart to true), checklistMarkerLineStarts(text))
     }
 
     @Test
