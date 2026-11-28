@@ -29,7 +29,9 @@ data class NoteTextStyle(
     val start: Int,
     val end: Int,
     val bold: Boolean = false,
-    val italic: Boolean = false
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false
 )
 
 data class Note(
@@ -128,7 +130,13 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                             val start = style.optInt("start", -1)
                             val end = style.optInt("end", -1)
                             if (start >= 0 && end > start) {
-                                add(NoteTextStyle(start, end, style.optBoolean("bold"), style.optBoolean("italic")))
+                                add(NoteTextStyle(
+                                    start, end,
+                                    style.optBoolean("bold"),
+                                    style.optBoolean("italic"),
+                                    style.optBoolean("underline"),
+                                    style.optBoolean("strikethrough")
+                                ))
                             }
                         }
                     }
@@ -142,7 +150,15 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                                     val style = blockStyles.optJSONObject(styleIndex) ?: continue
                                     val start = style.optInt("start", -1)
                                     val end = style.optInt("end", -1)
-                                    if (start >= 0 && end > start) add(NoteTextStyle(start, end, style.optBoolean("bold"), style.optBoolean("italic")))
+                                    if (start >= 0 && end > start) add(
+                                        NoteTextStyle(
+                                            start, end,
+                                            style.optBoolean("bold"),
+                                            style.optBoolean("italic"),
+                                            style.optBoolean("underline"),
+                                            style.optBoolean("strikethrough")
+                                        )
+                                    )
                                 }
                             }
                             add(DocumentBlock(
@@ -220,14 +236,19 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
         val stylesJson = JSONArray().apply {
             note.textStyles.forEach { style ->
                 put(JSONObject().put("start", style.start).put("end", style.end)
-                    .put("bold", style.bold).put("italic", style.italic))
+                    .put("bold", style.bold).put("italic", style.italic)
+                    .put("underline", style.underline).put("strikethrough", style.strikethrough))
             }
         }
         val blocksJson = JSONArray().apply {
             note.blocks.forEach { block ->
                 val blockStyles = JSONArray().apply {
                     block.textStyles.forEach { style ->
-                        put(JSONObject().put("start", style.start).put("end", style.end).put("bold", style.bold).put("italic", style.italic))
+                        put(
+                            JSONObject().put("start", style.start).put("end", style.end)
+                                .put("bold", style.bold).put("italic", style.italic)
+                                .put("underline", style.underline).put("strikethrough", style.strikethrough)
+                        )
                     }
                 }
                 put(JSONObject().put("id", block.id).put("type", block.type.name).put("text", block.text)

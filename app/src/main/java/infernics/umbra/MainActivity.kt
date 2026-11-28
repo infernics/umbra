@@ -4,6 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import android.os.SystemClock
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.material3.FilterChip
@@ -93,6 +94,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -116,6 +118,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.ParagraphStyle
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -1375,6 +1380,294 @@ private fun CompactChecklistCheckbox(
     }
 }
 
+private const val NOTE_CHECKBOX_EMPTY = "☐ "
+private const val NOTE_CHECKBOX_DONE = "☑ "
+private const val NOTE_CHECKBOX_MARKER_LENGTH = 2
+
+private data class EditorTypingFormat(
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false
+)
+
+private data class EditorTextChange(
+    val start: Int,
+    val oldEnd: Int,
+    val newEnd: Int
+)
+
+private fun editorLineStartAt(text: String, offset: Int): Int {
+    if (offset <= 0 || text.isEmpty()) return 0
+    return text.lastIndexOf('\n', (offset - 1).coerceAtMost(text.length - 1)) + 1
+}
+
+private fun findEditorTextChange(oldText: String, newText: String): EditorTextChange {
+    var prefix = 0
+    val prefixLimit = minOf(oldText.length, newText.length)
+    while (prefix < prefixLimit && oldText[prefix] == newText[prefix]) prefix++
+
+    var suffix = 0
+    while (suffix < oldText.length - prefix && suffix < newText.length - prefix &&
+        oldText[oldText.length - 1 - suffix] == newText[newText.length - 1 - suffix]
+    ) suffix++
+
+    return EditorTextChange(prefix, oldText.length - suffix, newText.length - suffix)
+}
+
+private fun formatAt(annotated: AnnotatedString, requestedOffset: Int): EditorTypingFormat {
+    if (annotated.text.isEmpty()) return EditorTypingFormat()
+    val offset = requestedOffset.coerceIn(0, annotated.text.length)
+    val probe = if (offset == annotated.text.length) (offset - 1).coerceAtLeast(0) else offset
+    var bold = false
+    var italic = false
+    var underline = false
+    var strikethrough = false
+    annotated.spanStyles.forEach { range ->
+        if (probe >= range.start && probe < range.end) {
+            range.item.fontWeight?.let { bold = it == FontWeight.Bold }
+            range.item.fontStyle?.let {
+                italic = it == androidx.compose.ui.text.font.FontStyle.Italic
+            }
+            range.item.textDecoration?.let { decoration ->
+                underline = decoration.contains(TextDecoration.Underline)
+                strikethrough = decoration.contains(TextDecoration.LineThrough)
+            }
+        }
+    }
+    return EditorTypingFormat(bold, italic, underline, strikethrough)
+}
+
+private fun stylesFromAnnotatedString(
+    annotated: AnnotatedString,
+    textStart: Int,
+    textEnd: Int
+): List<NoteTextStyle> {
+    val start = textStart.coerceIn(0, annotated.text.length)
+    val end = textEnd.coerceIn(start, annotated.text.length)
+    if (end <= start) return emptyList()
+    val relevant = annotated.spanStyles.filter { range ->
+        range.start < end && range.end > start && (
+            range.item.fontWeight != null || range.item.fontStyle != null || range.item.textDecoration != null
+        )
+    }
+    if (relevant.isEmpty()) return emptyList()
+
+    fun formatAtIndex(index: Int): EditorTypingFormat {
+        var bold = false
+        var italic = false
+        var underline = false
+        var strikethrough = false
+        relevant.forEach { range ->
+            if (index >= range.start && index < range.end) {
+                range.item.fontWeight?.let { bold = it == FontWeight.Bold }
+                range.item.fontStyle?.let {
+                    italic = it == androidx.compose.ui.text.font.FontStyle.Italic
+                }
+                range.item.textDecoration?.let { decoration ->
+                    underline = decoration.contains(TextDecoration.Underline)
+                    strikethrough = decoration.contains(TextDecoration.LineThrough)
+                }
+            }
+        }
+        return EditorTypingFormat(bold, italic, underline, strikethrough)
+    }
+
+    val result = mutableListOf<NoteTextStyle>()
+    var runStart = start
+    var previous = formatAtIndex(start)
+    for (index in start + 1 until end) {
+        val current = formatAtIndex(index)
+        if (current != previous) {
+            result += NoteTextStyle(
+                runStart - start, index - start,
+                previous.bold, previous.italic, previous.underline, previous.strikethrough
+            )
+            runStart = index
+            previous = current
+        }
+    }
+    result += NoteTextStyle(
+        runStart - start, end - start,
+        previous.bold, previous.italic, previous.underline, previous.strikethrough
+    )
+    return result
+}
+
+private fun buildEditorBody(
+    blocks: List<DocumentBlock>,
+    markerColor: Color,
+    checkedTextColor: Color
+): AnnotatedString = buildAnnotatedString {
+    blocks.forEachIndexed { index, block ->
+        val paragraphStart = length
+        if (block.type == DocumentBlockType.CHECKLIST) {
+            val markerStart = length
+            append(if (block.checked) NOTE_CHECKBOX_DONE else NOTE_CHECKBOX_EMPTY)
+            addStyle(SpanStyle(fontSize = 15.sp, color = markerColor), markerStart, length)
+        }
+        val textStart = length
+        append(block.text)
+        if (block.checked && length > textStart) {
+            addStyle(SpanStyle(color = checkedTextColor), textStart, length)
+        }
+        block.textStyles.forEach { style ->
+            val start = (textStart + style.start).coerceIn(textStart, length)
+            val end = (textStart + style.end).coerceIn(start, length)
+            if (end > start) {
+                val decorations = buildList {
+                    if (style.underline) add(TextDecoration.Underline)
+                    if (style.strikethrough) add(TextDecoration.LineThrough)
+                }
+                addStyle(
+                    SpanStyle(
+                        fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic
+                            else androidx.compose.ui.text.font.FontStyle.Normal,
+                        textDecoration = if (decorations.isEmpty()) TextDecoration.None
+                            else TextDecoration.combine(decorations)
+                    ),
+                    start,
+                    end
+                )
+            }
+        }
+        if (index < blocks.lastIndex) append('\n')
+        if (length > paragraphStart) {
+            addStyle(
+                ParagraphStyle(lineHeight = if (block.type == DocumentBlockType.CHECKLIST) 25.sp else 22.sp),
+                paragraphStart,
+                length
+            )
+        }
+    }
+}
+
+private fun editorBlocksFromValue(
+    value: AnnotatedString,
+    previousBlocks: List<DocumentBlock>
+): List<DocumentBlock> {
+    val text = value.text
+    val result = mutableListOf<DocumentBlock>()
+    var lineStart = 0
+    var lineIndex = 0
+    while (lineStart <= text.length) {
+        val newline = text.indexOf('\n', lineStart)
+        val lineEnd = if (newline >= 0) newline else text.length
+        val line = text.substring(lineStart, lineEnd)
+        val checked = line.startsWith(NOTE_CHECKBOX_DONE)
+        val checklist = checked || line.startsWith(NOTE_CHECKBOX_EMPTY)
+        val markerLength = if (checklist) NOTE_CHECKBOX_MARKER_LENGTH else 0
+        val contentStart = lineStart + markerLength
+        val content = text.substring(contentStart, lineEnd)
+        val previous = previousBlocks.getOrNull(lineIndex)
+        result += DocumentBlock(
+            id = previous?.id ?: DocumentBlock().id,
+            type = if (checklist) DocumentBlockType.CHECKLIST else DocumentBlockType.PARAGRAPH,
+            text = content,
+            checked = checked,
+            textStyles = stylesFromAnnotatedString(value, contentStart, lineEnd)
+        )
+        lineIndex++
+        if (newline < 0) break
+        lineStart = newline + 1
+    }
+    return result.ifEmpty { listOf(DocumentBlock()) }
+}
+
+private fun applyTypingFormat(
+    source: AnnotatedString,
+    start: Int,
+    end: Int,
+    format: EditorTypingFormat
+): AnnotatedString {
+    if (end <= start) return source
+    return buildAnnotatedString {
+        append(source)
+        val decorations = buildList {
+            if (format.underline) add(TextDecoration.Underline)
+            if (format.strikethrough) add(TextDecoration.LineThrough)
+        }
+        addStyle(
+            SpanStyle(
+                fontWeight = if (format.bold) FontWeight.Bold else FontWeight.Normal,
+                fontStyle = if (format.italic) androidx.compose.ui.text.font.FontStyle.Italic
+                    else androidx.compose.ui.text.font.FontStyle.Normal,
+                textDecoration = if (decorations.isEmpty()) TextDecoration.None
+                    else TextDecoration.combine(decorations)
+            ),
+            start.coerceIn(0, source.length),
+            end.coerceIn(start, source.length)
+        )
+    }
+}
+
+private fun addChecklistPrefixesToNewLines(
+    source: AnnotatedString,
+    insertionStart: Int,
+    insertionEnd: Int
+): Pair<AnnotatedString, List<Int>> {
+    val insertAfter = mutableListOf<Int>()
+    for (index in insertionStart.coerceAtLeast(0) until insertionEnd.coerceAtMost(source.text.length)) {
+        if (source.text[index] == '\n') {
+            val nextChar = source.text.getOrNull(index + 1)
+            if (nextChar != '☐' && nextChar != '☑') insertAfter += index + 1
+        }
+    }
+    if (insertAfter.isEmpty()) return source to emptyList()
+
+    val finalText = StringBuilder()
+    source.text.forEachIndexed { index, char ->
+        finalText.append(char)
+        if (index + 1 in insertAfter) finalText.append(NOTE_CHECKBOX_EMPTY)
+    }
+    fun mapOffset(offset: Int): Int = offset + insertAfter.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+
+    val builder = AnnotatedString.Builder()
+    builder.append(finalText.toString())
+    source.spanStyles.forEach { range ->
+        val start = mapOffset(range.start).coerceIn(0, finalText.length)
+        val end = mapOffset(range.end).coerceIn(start, finalText.length)
+        if (end > start) builder.addStyle(range.item, start, end)
+    }
+    source.paragraphStyles.forEach { range ->
+        val start = mapOffset(range.start).coerceIn(0, finalText.length)
+        val end = mapOffset(range.end).coerceIn(start, finalText.length)
+        if (end > start) builder.addStyle(range.item, start, end)
+    }
+    return builder.toAnnotatedString() to insertAfter
+}
+
+private fun replaceAnnotatedRange(
+    source: AnnotatedString,
+    start: Int,
+    end: Int,
+    replacement: String
+): AnnotatedString {
+    val safeStart = start.coerceIn(0, source.length)
+    val safeEnd = end.coerceIn(safeStart, source.length)
+    val newText = source.text.replaceRange(safeStart, safeEnd, replacement)
+    val delta = replacement.length - (safeEnd - safeStart)
+    fun mapOffset(offset: Int): Int = when {
+        offset < safeStart -> offset
+        offset >= safeEnd -> offset + delta
+        else -> safeStart
+    }
+    val builder = AnnotatedString.Builder()
+    builder.append(newText)
+    source.spanStyles.forEach { range ->
+        val mappedStart = mapOffset(range.start).coerceIn(0, newText.length)
+        val mappedEnd = mapOffset(range.end).coerceIn(mappedStart, newText.length)
+        if (mappedEnd > mappedStart) builder.addStyle(range.item, mappedStart, mappedEnd)
+    }
+    source.paragraphStyles.forEach { range ->
+        val mappedStart = mapOffset(range.start).coerceIn(0, newText.length)
+        val mappedEnd = mapOffset(range.end).coerceIn(mappedStart, newText.length)
+        if (mappedEnd > mappedStart) builder.addStyle(range.item, mappedStart, mappedEnd)
+    }
+    return builder.toAnnotatedString()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NoteEditorScreen(
@@ -1385,6 +1678,8 @@ private fun NoteEditorScreen(
     onDiscard: () -> Unit
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
+    val checkboxMarkerColor = MaterialTheme.colorScheme.primary
+    val checkedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     var blocks by remember(note.id) {
         mutableStateOf(
             note.blocks.ifEmpty { migrateLegacyDocument(note.kind, note.body, note.textStyles, note.checklist) }
@@ -1392,17 +1687,32 @@ private fun NoteEditorScreen(
                 .ifEmpty { listOf(DocumentBlock()) }
         )
     }
-    var focusNextId by remember(note.id) { mutableStateOf<String?>(null) }
-    var activeBlockId by remember(note.id) { mutableStateOf(blocks.firstOrNull()?.id) }
-    var activeSelection by remember(note.id) { mutableStateOf(TextRange.Zero) }
+    var bodyValue by remember(note.id) {
+        mutableStateOf(buildEditorBody(blocks, checkboxMarkerColor, checkedTextColor).let { body ->
+            TextFieldValue(body, selection = TextRange(body.length))
+        })
+    }
     var checklistMode by remember(note.id) {
         mutableStateOf(blocks.firstOrNull()?.type == DocumentBlockType.CHECKLIST)
+    }
+    var typingFormat by remember(note.id) {
+        val initialBody = buildEditorBody(blocks, checkboxMarkerColor, checkedTextColor)
+        mutableStateOf(formatAt(initialBody, initialBody.length))
     }
     var dirty by remember(note.id) { mutableStateOf(false) }
     var hasBeenEdited by remember(note.id) { mutableStateOf(false) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var editRevision by remember(note.id) { mutableStateOf(0) }
     var editedAt by remember(note.id) { mutableStateOf(note.updatedAt) }
+    var bodyTextLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val bodyFocusRequester = remember(note.id) { FocusRequester() }
+
+    LaunchedEffect(note.id, checkboxMarkerColor, checkedTextColor) {
+        val parsed = editorBlocksFromValue(bodyValue.annotatedString, blocks)
+        blocks = parsed
+        val refreshed = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
+        bodyValue = TextFieldValue(refreshed, selection = bodyValue.selection, composition = bodyValue.composition)
+    }
 
     fun markDirty() {
         dirty = true
@@ -1412,121 +1722,102 @@ private fun NoteEditorScreen(
         saveStatus = "Есть несохранённые изменения"
     }
 
-    fun updateBlock(updated: DocumentBlock) {
-        blocks = blocks.map { if (it.id == updated.id) updated else it }
-        markDirty()
-    }
-
-    fun insertBlockAfter(id: String, type: DocumentBlockType, text: String = "", checked: Boolean = false) {
-        val index = blocks.indexOfFirst { it.id == id }.let { if (it < 0) blocks.lastIndex else it }
-        val newBlock = DocumentBlock(type = type, text = text, checked = checked)
-        blocks = blocks.toMutableList().apply { add((index + 1).coerceAtMost(size), newBlock) }
-        focusNextId = newBlock.id
-        activeBlockId = newBlock.id
-        checklistMode = type == DocumentBlockType.CHECKLIST
-        markDirty()
-    }
-
-    fun removeEditorBlock(block: DocumentBlock) {
-        val index = blocks.indexOfFirst { it.id == block.id }
-        if (index < 0) return
-        // Drop all empty rows at the same time: they are not document content.
-        val previous = blocks.take(index).lastOrNull { it.id != block.id && it.text.isNotBlank() }
-        val next = blocks.drop(index + 1).firstOrNull { it.text.isNotBlank() }
-        val remaining = blocks.filter { it.id != block.id && it.text.isNotBlank() }
-        if (remaining.isEmpty()) {
-            val empty = DocumentBlock(type = DocumentBlockType.PARAGRAPH)
-            blocks = listOf(empty)
-            activeBlockId = empty.id
-            focusNextId = empty.id
-            activeSelection = TextRange.Zero
-            checklistMode = false
-        } else {
-            blocks = remaining
-            val target = previous ?: next ?: remaining.first()
-            val caret = if (previous != null) previous.text.length else 0
-            activeBlockId = target.id
-            focusNextId = target.id
-            activeSelection = TextRange(caret)
-            checklistMode = target.type == DocumentBlockType.CHECKLIST
-        }
-        markDirty()
-    }
-
-    fun removeChecklistMarker(block: DocumentBlock) {
-        val index = blocks.indexOfFirst { it.id == block.id }
-        if (index < 0 || block.type != DocumentBlockType.CHECKLIST) return
-        blocks = blocks.toMutableList().apply {
-            this[index] = block.copy(type = DocumentBlockType.PARAGRAPH, checked = false)
-        }
-        checklistMode = false
-        activeBlockId = block.id
-        activeSelection = TextRange.Zero
-        focusNextId = block.id
-        markDirty()
-    }
-
-    fun mergeParagraphWithPrevious(block: DocumentBlock) {
-        val index = blocks.indexOfFirst { it.id == block.id }
-        if (index <= 0) return
-        val previous = blocks[index - 1]
-        val mergedText = previous.text + block.text
-        val mergedStyles = previous.textStyles + block.textStyles.map { style ->
-            style.copy(start = style.start + previous.text.length, end = style.end + previous.text.length)
-        }
-        val merged = previous.copy(text = mergedText, textStyles = mergedStyles)
-        blocks = blocks.toMutableList().apply {
-            this[index - 1] = merged
-            removeAt(index)
-        }
-        activeBlockId = previous.id
-        focusNextId = previous.id
-        activeSelection = TextRange(previous.text.length)
-        checklistMode = previous.type == DocumentBlockType.CHECKLIST
-        markDirty()
-    }
-
-    fun handleBackspaceAtStart(block: DocumentBlock, text: String, selection: TextRange): Boolean {
-        if (selection.start != 0 || selection.end != 0) return false
-        val index = blocks.indexOfFirst { it.id == block.id }
-        if (index < 0) return false
-        if (text.isEmpty()) {
-            if (blocks.size > 1 || block.type == DocumentBlockType.CHECKLIST) {
-                removeEditorBlock(block)
-                return true
-            }
-            return false
-        }
-        if (block.type == DocumentBlockType.CHECKLIST) {
-            // Backspace at the start removes the checklist marker, including on the first row.
-            removeChecklistMarker(block)
-            return true
-        }
-        if (index > 0) {
-            mergeParagraphWithPrevious(block)
-            return true
-        }
-        return false
+    fun setBodyValue(value: TextFieldValue, markAsDirty: Boolean = true) {
+        val parsed = editorBlocksFromValue(value.annotatedString, blocks)
+        blocks = parsed
+        val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
+        bodyValue = TextFieldValue(rendered, selection = value.selection)
+        val lineStart = editorLineStartAt(value.text, value.selection.end)
+        checklistMode = value.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+            value.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+        if (markAsDirty) markDirty()
     }
 
     fun toggleChecklistMode() {
-        val nextType = if (checklistMode) DocumentBlockType.PARAGRAPH else DocumentBlockType.CHECKLIST
-        val current = blocks.firstOrNull { it.id == activeBlockId }
-        if (current == null) {
-            val block = DocumentBlock(type = nextType)
-            blocks = blocks + block
-            focusNextId = block.id
-            activeBlockId = block.id
-            checklistMode = nextType == DocumentBlockType.CHECKLIST
-            markDirty()
-        } else if (current.text.isBlank() && current.type != nextType) {
-            updateBlock(current.copy(type = nextType, checked = false, textStyles = emptyList()))
-            focusNextId = current.id
-            activeBlockId = current.id
-            checklistMode = nextType == DocumentBlockType.CHECKLIST
-        } else {
-            insertBlockAfter(current.id, nextType)
+        val cursor = bodyValue.selection.end.coerceIn(0, bodyValue.text.length)
+        val lineStart = editorLineStartAt(bodyValue.text, cursor)
+        val isChecklist = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+            bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+        val replacement = if (isChecklist) "" else NOTE_CHECKBOX_EMPTY
+        val editStart = if (isChecklist) lineStart else lineStart
+        val editEnd = if (isChecklist) lineStart + NOTE_CHECKBOX_MARKER_LENGTH else lineStart
+        val annotated = replaceAnnotatedRange(bodyValue.annotatedString, editStart, editEnd, replacement)
+        val delta = replacement.length - (editEnd - editStart)
+        fun remap(offset: Int): Int = when {
+            offset < editStart -> offset
+            offset >= editEnd -> (offset + delta).coerceIn(0, annotated.length)
+            else -> (editStart + replacement.length).coerceIn(0, annotated.length)
         }
+        val selection = TextRange(remap(bodyValue.selection.start), remap(bodyValue.selection.end))
+        setBodyValue(TextFieldValue(annotated, selection = selection), markAsDirty = true)
+        bodyFocusRequester.requestFocus()
+    }
+
+    fun styleSpan(formatName: String, enabled: Boolean, current: EditorTypingFormat): SpanStyle = when (formatName) {
+        "bold" -> SpanStyle(fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal)
+        "italic" -> SpanStyle(
+            fontStyle = if (enabled) androidx.compose.ui.text.font.FontStyle.Italic
+                else androidx.compose.ui.text.font.FontStyle.Normal
+        )
+        else -> {
+            val underline = if (formatName == "underline") enabled else current.underline
+            val strike = if (formatName == "strike") enabled else current.strikethrough
+            val decorations = buildList {
+                if (underline) add(TextDecoration.Underline)
+                if (strike) add(TextDecoration.LineThrough)
+            }
+            SpanStyle(textDecoration = if (decorations.isEmpty()) TextDecoration.None else TextDecoration.combine(decorations))
+        }
+    }
+
+    fun toggleTextFormat(formatName: String) {
+        val selection = bodyValue.selection
+        if (selection.min == selection.max) {
+            typingFormat = when (formatName) {
+                "bold" -> typingFormat.copy(bold = !typingFormat.bold)
+                "italic" -> typingFormat.copy(italic = !typingFormat.italic)
+                "underline" -> typingFormat.copy(underline = !typingFormat.underline)
+                else -> typingFormat.copy(strikethrough = !typingFormat.strikethrough)
+            }
+            return
+        }
+
+        val currentAtStart = formatAt(bodyValue.annotatedString, selection.min)
+        val currentAtEnd = formatAt(bodyValue.annotatedString, (selection.max - 1).coerceAtLeast(selection.min))
+        val currentlyEnabled = when (formatName) {
+            "bold" -> currentAtStart.bold && currentAtEnd.bold
+            "italic" -> currentAtStart.italic && currentAtEnd.italic
+            "underline" -> currentAtStart.underline && currentAtEnd.underline
+            else -> currentAtStart.strikethrough && currentAtEnd.strikethrough
+        }
+        val updated = buildAnnotatedString {
+            append(bodyValue.annotatedString)
+            addStyle(styleSpan(formatName, !currentlyEnabled, currentAtStart), selection.min, selection.max)
+        }
+        val parsed = editorBlocksFromValue(updated, blocks)
+        blocks = parsed
+        val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
+        bodyValue = TextFieldValue(rendered, selection = selection)
+        typingFormat = when (formatName) {
+            "bold" -> typingFormat.copy(bold = !currentlyEnabled)
+            "italic" -> typingFormat.copy(italic = !currentlyEnabled)
+            "underline" -> typingFormat.copy(underline = !currentlyEnabled)
+            else -> typingFormat.copy(strikethrough = !currentlyEnabled)
+        }
+        markDirty()
+    }
+
+    fun toggleCheckboxAtLine(lineStart: Int) {
+        bodyFocusRequester.requestFocus()
+        val oldMarker = bodyValue.text.substring(lineStart, (lineStart + NOTE_CHECKBOX_MARKER_LENGTH).coerceAtMost(bodyValue.text.length))
+        val replacement = when {
+            oldMarker.startsWith(NOTE_CHECKBOX_EMPTY.trimEnd()) -> NOTE_CHECKBOX_DONE.take(1)
+            oldMarker.startsWith(NOTE_CHECKBOX_DONE.trimEnd()) -> NOTE_CHECKBOX_EMPTY.take(1)
+            else -> return
+        }
+        val annotated = replaceAnnotatedRange(bodyValue.annotatedString, lineStart, lineStart + 1, replacement)
+        val cursor = (lineStart + NOTE_CHECKBOX_MARKER_LENGTH).coerceAtMost(annotated.length)
+        setBodyValue(TextFieldValue(annotated, selection = TextRange(cursor)), markAsDirty = true)
     }
 
     fun currentNote(): Note {
@@ -1612,12 +1903,6 @@ private fun NoteEditorScreen(
     }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {},
-                navigationIcon = { IconButton(onClick = ::finishEditing) { Icon(Icons.Default.ArrowBack, "Назад") } }
-            )
-        },
         bottomBar = {
             Surface(
                 modifier = Modifier.fillMaxWidth().imePadding().navigationBarsPadding(),
@@ -1625,33 +1910,30 @@ private fun NoteEditorScreen(
                 tonalElevation = 3.dp
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Start
                 ) {
-                    val selected = blocks.firstOrNull { it.id == activeBlockId }
-                    IconButton(
-                        enabled = selected != null && activeSelection.min < activeSelection.max,
-                        onClick = {
-                            val block = blocks.firstOrNull { it.id == activeBlockId } ?: return@IconButton
-                            updateBlock(block.copy(textStyles = block.textStyles + NoteTextStyle(
-                                activeSelection.min, activeSelection.max, bold = true
-                            )))
-                        }
-                    ) { Text("B", fontWeight = FontWeight.Bold, fontSize = 17.sp) }
-                    IconButton(
-                        enabled = selected != null && activeSelection.min < activeSelection.max,
-                        onClick = {
-                            val block = blocks.firstOrNull { it.id == activeBlockId } ?: return@IconButton
-                            updateBlock(block.copy(textStyles = block.textStyles + NoteTextStyle(
-                                activeSelection.min, activeSelection.max, italic = true
-                            )))
-                        }
-                    ) { Text("I", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp) }
+                    IconButton(onClick = { toggleTextFormat("bold") }) {
+                        Text("B", color = if (typingFormat.bold) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    }
+                    IconButton(onClick = { toggleTextFormat("italic") }) {
+                        Text("I", color = if (typingFormat.italic) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp)
+                    }
+                    IconButton(onClick = { toggleTextFormat("strike") }) {
+                        Text("S", color = if (typingFormat.strikethrough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            textDecoration = TextDecoration.LineThrough, fontSize = 17.sp)
+                    }
+                    IconButton(onClick = { toggleTextFormat("underline") }) {
+                        Text("U", color = if (typingFormat.underline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            textDecoration = TextDecoration.Underline, fontSize = 17.sp)
+                    }
                     IconButton(onClick = ::toggleChecklistMode) {
                         Icon(
                             Icons.Default.CheckBoxOutlineBlank,
-                            contentDescription = "Добавить чек-лист",
+                            contentDescription = "Переключить строку чек-листа",
                             tint = if (checklistMode) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1679,6 +1961,7 @@ private fun NoteEditorScreen(
                     fontWeight = FontWeight.Normal,
                     lineHeight = 38.sp
                 ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
                 decorationBox = { inner ->
                     Box {
@@ -1696,7 +1979,7 @@ private fun NoteEditorScreen(
             )
 
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 22.dp),
+                Modifier.fillMaxWidth().padding(bottom = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -1711,249 +1994,89 @@ private fun NoteEditorScreen(
                 )
             }
 
-            blocks.forEach { block ->
-                key(block.id) {
-                    val focusRequester = remember(block.id) { FocusRequester() }
-                    LaunchedEffect(focusNextId) {
-                        if (focusNextId == block.id) {
-                            focusRequester.requestFocus()
-                            focusNextId = null
-                        }
+            Box(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp)
+                    .clickable {
+                        bodyFocusRequester.requestFocus()
+                        val end = bodyValue.text.length
+                        bodyValue = bodyValue.copy(selection = TextRange(end))
+                        val lineStart = editorLineStartAt(bodyValue.text, end)
+                        checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+                            bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
                     }
-
-                    if (block.type == DocumentBlockType.PARAGRAPH) {
-                        var value by remember(block.id, block.text, block.textStyles, focusNextId == block.id) {
-                            mutableStateOf(TextFieldValue(buildAnnotatedString {
-                                append(block.text)
-                                block.textStyles.forEach { style ->
-                                    val start = style.start.coerceIn(0, block.text.length)
-                                    val end = style.end.coerceIn(start, block.text.length)
-                                    if (end > start) addStyle(
-                                        SpanStyle(
-                                            fontWeight = if (style.bold) FontWeight.Bold else null,
-                                            fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic else null
-                                        ), start, end
-                                    )
-                                }
-                            }, selection = if (activeBlockId == block.id) activeSelection else TextRange(block.text.length)))
-                        }
-                        BasicTextField(
-                            value = value,
-                            onValueChange = { next ->
-                                if (next.text.contains('\n')) {
-                                    val parts = next.text.split('\n')
-                                    val firstText = parts.first()
-                                    fun stylesForSegment(segmentStart: Int, segmentEnd: Int): List<NoteTextStyle> =
-                                        next.annotatedString.spanStyles.mapNotNull { range ->
-                                            val start = maxOf(range.start, segmentStart)
-                                            val end = minOf(range.end, segmentEnd)
-                                            val bold = range.item.fontWeight == FontWeight.Bold
-                                            val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
-                                            if (end > start && (bold || italic)) {
-                                                NoteTextStyle(start - segmentStart, end - segmentStart, bold, italic)
-                                            } else null
-                                        }
-                                    val newBlocks = mutableListOf<DocumentBlock>()
-                                    var segmentStart = firstText.length + 1
-                                    parts.drop(1).forEach { segment ->
-                                        val segmentEnd = segmentStart + segment.length
-                                        newBlocks += DocumentBlock(
-                                            text = segment,
-                                            textStyles = stylesForSegment(segmentStart, segmentEnd)
-                                        )
-                                        segmentStart = segmentEnd + 1
-                                    }
-                                    val index = blocks.indexOfFirst { it.id == block.id }
-                                    if (index >= 0) {
-                                        blocks = blocks.toMutableList().apply {
-                                            this[index] = block.copy(
-                                                text = firstText,
-                                                textStyles = stylesForSegment(0, firstText.length)
-                                            )
-                                            addAll(index + 1, newBlocks)
-                                        }
-                                        value = TextFieldValue(firstText)
-                                        activeSelection = TextRange.Zero
-                                        activeBlockId = newBlocks.lastOrNull()?.id ?: block.id
-                                        focusNextId = newBlocks.lastOrNull()?.id
-                                        markDirty()
-                                    }
-                                    checklistMode = false
-                                } else if (next.text.isEmpty() && block.text.isNotEmpty() && blocks.size > 1) {
-                                    removeEditorBlock(block)
-                                } else {
-                                    value = next
-                                    activeBlockId = block.id
-                                    activeSelection = next.selection
-                                    checklistMode = false
-                                    updateBlock(block.copy(
-                                        text = next.text,
-                                        textStyles = next.annotatedString.spanStyles.mapNotNull { range ->
-                                            val bold = range.item.fontWeight == FontWeight.Bold
-                                            val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
-                                            if (bold || italic) NoteTextStyle(range.start, range.end, bold, italic) else null
-                                        }
-                                    ))
-                                }
-                            },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface,
-                                fontSize = 18.sp,
-                                lineHeight = 22.sp
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                                .defaultMinSize(minHeight = 30.dp)
-                                .focusRequester(focusRequester)
-                                .onFocusChanged { state ->
-                                    if (state.isFocused) {
-                                        activeBlockId = block.id
-                                        checklistMode = false
-                                    }
-                                }
-                                .padding(vertical = 2.dp)
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace) {
-                                        handleBackspaceAtStart(block, value.text, value.selection)
-                                    } else false
-                                },
-                            decorationBox = { inner -> inner() }
-                        )
-                    } else {
-                        Row(
-                            Modifier.fillMaxWidth().heightIn(min = 36.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CompactChecklistCheckbox(
-                                checked = block.checked,
-                                onCheckedChange = { updateBlock(block.copy(checked = it)) }
+            ) {
+                BasicTextField(
+                    value = bodyValue,
+                    onValueChange = { next ->
+                        if (next.text == bodyValue.text) {
+                            bodyValue = next
+                            val cursor = next.selection.end
+                            val lineStart = editorLineStartAt(next.text, cursor)
+                            checklistMode = next.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+                                next.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                        } else {
+                            val change = findEditorTextChange(bodyValue.text, next.text)
+                            val formatted = applyTypingFormat(next.annotatedString, change.start, change.newEnd, typingFormat)
+                            val (withChecklistPrefixes, insertedPositions) =
+                                if (checklistMode) addChecklistPrefixesToNewLines(formatted, change.start, change.newEnd)
+                                else formatted to emptyList()
+                            fun mapOffset(offset: Int): Int = offset + insertedPositions.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+                            val mappedSelection = TextRange(
+                                mapOffset(next.selection.start).coerceIn(0, withChecklistPrefixes.length),
+                                mapOffset(next.selection.end).coerceIn(0, withChecklistPrefixes.length)
                             )
-                            var taskValue by remember(block.id, block.text, block.textStyles, focusNextId == block.id) {
-                                mutableStateOf(TextFieldValue(buildAnnotatedString {
-                                    append(block.text)
-                                    block.textStyles.forEach { style ->
-                                        val styleStart = style.start.coerceIn(0, block.text.length)
-                                        val styleEnd = style.end.coerceIn(styleStart, block.text.length)
-                                        if (styleEnd > styleStart) addStyle(
-                                            SpanStyle(
-                                                fontWeight = if (style.bold) FontWeight.Bold else null,
-                                                fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic else null
-                                            ), styleStart, styleEnd
-                                        )
-                                    }
-                                }, selection = if (activeBlockId == block.id) activeSelection else TextRange(block.text.length)))
+                            val mappedComposition = next.composition?.let { composition ->
+                                TextRange(
+                                    mapOffset(composition.start).coerceIn(0, withChecklistPrefixes.length),
+                                    mapOffset(composition.end).coerceIn(0, withChecklistPrefixes.length)
+                                )
                             }
-                            BasicTextField(
-                                value = taskValue,
-                                onValueChange = { next ->
-                                    if (next.text.isEmpty() && block.text.isNotEmpty()) {
-                                        // Empty checklist rows disappear together with their marker.
-                                        removeEditorBlock(block)
-                                    } else if (next.text.contains('\n')) {
-                                        val parts = next.text.split('\n')
-                                        val firstText = parts.first()
-                                        if (firstText.isBlank() && parts.drop(1).all { it.isEmpty() }) {
-                                            blocks = blocks.map {
-                                                if (it.id == block.id) it.copy(type = DocumentBlockType.PARAGRAPH, checked = false, text = "")
-                                                else it
-                                            }
-                                            taskValue = TextFieldValue("")
-                                            checklistMode = false
-                                            activeBlockId = block.id
-                                            activeSelection = TextRange.Zero
-                                            focusNextId = block.id
-                                            markDirty()
-                                        } else {
-                                            fun stylesForTaskSegment(segmentStart: Int, segmentEnd: Int): List<NoteTextStyle> =
-                                                next.annotatedString.spanStyles.mapNotNull { range ->
-                                                    val start = maxOf(range.start, segmentStart)
-                                                    val end = minOf(range.end, segmentEnd)
-                                                    val bold = range.item.fontWeight == FontWeight.Bold
-                                                    val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
-                                                    if (end > start && (bold || italic)) NoteTextStyle(start - segmentStart, end - segmentStart, bold, italic) else null
-                                                }
-                                            val newBlocks = mutableListOf<DocumentBlock>()
-                                            var segmentStart = firstText.length + 1
-                                            parts.drop(1).forEach { text ->
-                                                val segmentEnd = segmentStart + text.length
-                                                newBlocks += DocumentBlock(
-                                                    type = DocumentBlockType.CHECKLIST,
-                                                    text = text,
-                                                    textStyles = stylesForTaskSegment(segmentStart, segmentEnd)
-                                                )
-                                                segmentStart = segmentEnd + 1
-                                            }
-                                            val index = blocks.indexOfFirst { it.id == block.id }
-                                            if (index >= 0) {
-                                                val firstStyles = stylesForTaskSegment(0, firstText.length)
-                                                blocks = blocks.toMutableList().apply {
-                                                    this[index] = block.copy(text = firstText, textStyles = firstStyles)
-                                                    addAll(index + 1, newBlocks)
-                                                }
-                                                taskValue = TextFieldValue(firstText, selection = TextRange(firstText.length))
-                                                val nextBlock = newBlocks.firstOrNull()
-                                                if (nextBlock != null) {
-                                                    focusNextId = nextBlock.id
-                                                    activeBlockId = nextBlock.id
-                                                    activeSelection = TextRange(nextBlock.text.length)
-                                                }
-                                                markDirty()
-                                            }
-                                            checklistMode = true
-                                        }
-                                    } else {
-                                        taskValue = next
-                                        activeBlockId = block.id
-                                        activeSelection = next.selection
-                                        checklistMode = true
-                                        updateBlock(block.copy(
-                                            text = next.text,
-                                            textStyles = next.annotatedString.spanStyles.mapNotNull { range ->
-                                                val bold = range.item.fontWeight == FontWeight.Bold
-                                                val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
-                                                if (bold || italic) NoteTextStyle(range.start, range.end, bold, italic) else null
-                                            }
-                                        ))
-                                    }
-                                },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = if (block.checked) MaterialTheme.colorScheme.onSurfaceVariant
-                                        else MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 18.sp,
-                                    lineHeight = 25.sp
-                                ),
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                keyboardActions = KeyboardActions(onNext = {
-                                    if (block.text.isBlank()) {
-                                        blocks = blocks.map {
-                                            if (it.id == block.id) it.copy(type = DocumentBlockType.PARAGRAPH, checked = false)
-                                            else it
-                                        }
-                                        checklistMode = false
-                                        focusNextId = block.id
-                                        markDirty()
-                                    } else {
-                                        insertBlockAfter(block.id, DocumentBlockType.CHECKLIST)
-                                    }
-                                }),
-                                modifier = Modifier.weight(1f)
-                                    .focusRequester(focusRequester)
-                                    .onPreviewKeyEvent { event ->
-                                        if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace) {
-                                            handleBackspaceAtStart(block, taskValue.text, taskValue.selection)
-                                        } else false
-                                    }
-                                    .onFocusChanged { state ->
-                                        if (state.isFocused) {
-                                            activeBlockId = block.id
-                                            checklistMode = true
-                                        }
-                                    }
-                                    .padding(vertical = 5.dp),
-                                decorationBox = { inner -> inner() }
-                            )
+                            val parsedBlocks = editorBlocksFromValue(withChecklistPrefixes, blocks)
+                            blocks = parsedBlocks
+                            val renderedBody = buildEditorBody(parsedBlocks, checkboxMarkerColor, checkedTextColor)
+                            bodyValue = TextFieldValue(renderedBody, selection = mappedSelection, composition = mappedComposition)
+                            val lineStart = editorLineStartAt(renderedBody.text, mappedSelection.end)
+                            checklistMode = renderedBody.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+                                renderedBody.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                            markDirty()
                         }
-                    }
-                }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                        .focusRequester(bodyFocusRequester)
+                        .onFocusChanged { state ->
+                            if (state.isFocused && bodyValue.text.isEmpty()) checklistMode = false
+                        }
+                        .pointerInput(bodyValue.text, bodyTextLayout) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    event.changes.forEach { change ->
+                                        if (change.pressed && !change.previousPressed) {
+                                            val layout = bodyTextLayout ?: return@forEach
+                                            val offset = layout.getOffsetForPosition(change.position)
+                                                .coerceIn(0, bodyValue.text.length)
+                                            val lineStart = editorLineStartAt(bodyValue.text, offset)
+                                            val hasMarker = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+                                                bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                                            if (hasMarker && offset <= lineStart + 1) {
+                                                change.consume()
+                                                toggleCheckboxAtLine(lineStart)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontSize = 18.sp,
+                        lineHeight = 22.sp
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    onTextLayout = { bodyTextLayout = it },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
+                    decorationBox = { inner -> inner() }
+                )
             }
 
             Spacer(Modifier.height(24.dp))
