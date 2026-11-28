@@ -34,6 +34,19 @@ object NoteSaveQueue {
         }
     }
 
+    fun deleteAll(
+        repository: NoteRepository,
+        ids: List<String>,
+        onComplete: ((Result<Unit>) -> Unit)? = null
+    ) {
+        scope.launch {
+            val result = runOperation {
+                ids.distinct().forEach(repository::delete)
+            }
+            deliver(onComplete, result)
+        }
+    }
+
     fun reorder(
         repository: NoteRepository,
         orderedNotes: List<Note>,

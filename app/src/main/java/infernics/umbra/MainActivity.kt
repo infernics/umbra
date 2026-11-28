@@ -44,6 +44,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.FolderOpen
@@ -1001,19 +1003,6 @@ private fun NotesHomeScreen(
                     }
                 }
             },
-            onDeleted = { id, complete ->
-                NoteSaveQueue.delete(repository, id) { result ->
-                    if (result.isSuccess) {
-                        scope.launch {
-                            reload()
-                            complete(result)
-                            editing = null
-                        }
-                    } else {
-                        complete(result)
-                    }
-                }
-            },
             onDiscard = { editing = null }
         )
     } else {
@@ -1045,6 +1034,14 @@ private fun NotesHomeScreen(
                     }
                 }
             },
+            onDeleteSelected = { ids, complete ->
+                NoteSaveQueue.deleteAll(repository, ids.toList()) { result ->
+                    scope.launch {
+                        reload()
+                        complete(result)
+                    }
+                }
+            },
             onOpenFiles = onOpenFiles,
             onOpenSettings = onOpenSettings,
             onOpenCamera = onOpenCamera,
@@ -1062,75 +1059,121 @@ private fun NotesListScreen(
     onNew: () -> Unit,
     onOpen: (Note) -> Unit,
     onReorder: (String, String) -> Unit,
+    onDeleteSelected: (Set<String>, (Result<Unit>) -> Unit) -> Unit,
     onOpenFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCamera: () -> Unit,
     onLock: () -> Unit,
     onHiddenVaultRequest: () -> Unit
 ) {
+    val context = LocalContext.current
     val listState = rememberLazyListState()
     var draggedId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(0f) }
+    var selectedNoteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDeleteSelection by remember { mutableStateOf(false) }
+    val selectionMode = selectedNoteIds.isNotEmpty()
     val reorderCallback by rememberUpdatedState(onReorder)
     val lockCallback by rememberUpdatedState(onLock)
     val hiddenVaultCallback by rememberUpdatedState(onHiddenVaultRequest)
 
+    if (confirmDeleteSelection) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteSelection = false },
+            title = { Text("Удалить выбранные заметки?") },
+            text = { Text("Будет удалено заметок: ${selectedNoteIds.size}. Это действие нельзя отменить.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteSelection = false
+                    val ids = selectedNoteIds
+                    onDeleteSelected(ids) { result ->
+                        if (result.isSuccess) selectedNoteIds = emptySet()
+                        else Toast.makeText(
+                            context,
+                            "Не удалось удалить выбранные заметки.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }) { Text("Удалить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteSelection = false }) { Text("Отмена") }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
+                navigationIcon = {
+                    if (selectionMode) {
+                        IconButton(onClick = { selectedNoteIds = emptySet() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Отменить выбор")
+                        }
+                    }
+                },
                 title = {
-                    Column {
+                    if (selectionMode) Text("Выбрано: ${selectedNoteIds.size}")
+                    else Column {
                         Text("Umbra")
                         Text("infernics.ru", style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 actions = {
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
-                    }
-                    IconButton(onClick = onOpenFiles) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "Зашифрованные файлы")
-                    }
-                    val baseViewConfiguration = LocalViewConfiguration.current
-                    val fiveSecondViewConfiguration = remember(baseViewConfiguration) {
-                        object : ViewConfiguration by baseViewConfiguration {
-                            override val longPressTimeoutMillis: Long = 5_000L
+                    if (selectionMode) {
+                        IconButton(onClick = { confirmDeleteSelection = true }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные заметки")
                         }
-                    }
-                    CompositionLocalProvider(
-                        LocalViewConfiguration provides fiveSecondViewConfiguration
-                    ) {
-                        Icon(
-                            Icons.Default.Lock,
-                            contentDescription = "Заблокировать",
-                            modifier = Modifier
-                                .size(48.dp)
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onTap = { lockCallback() },
-                                        onLongPress = { hiddenVaultCallback() }
-                                    )
-                                }
-                                .padding(12.dp)
-                        )
+                    } else {
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
+                        }
+                        IconButton(onClick = onOpenFiles) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = "Зашифрованные файлы")
+                        }
+                        val baseViewConfiguration = LocalViewConfiguration.current
+                        val fiveSecondViewConfiguration = remember(baseViewConfiguration) {
+                            object : ViewConfiguration by baseViewConfiguration {
+                                override val longPressTimeoutMillis: Long = 5_000L
+                            }
+                        }
+                        CompositionLocalProvider(
+                            LocalViewConfiguration provides fiveSecondViewConfiguration
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = "Заблокировать",
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onTap = { lockCallback() },
+                                            onLongPress = { hiddenVaultCallback() }
+                                        )
+                                    }
+                                    .padding(12.dp)
+                            )
+                        }
                     }
                 }
             )
         },
         floatingActionButton = {
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                SmallFloatingActionButton(onClick = onOpenCamera) {
-                    Icon(
-                        Icons.Default.PhotoCamera,
-                        contentDescription = "Снять фото в зашифрованное хранилище"
-                    )
-                }
-                FloatingActionButton(onClick = onNew) {
-                    Icon(Icons.Default.Add, contentDescription = "Создать")
+            if (!selectionMode) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SmallFloatingActionButton(onClick = onOpenCamera) {
+                        Icon(
+                            Icons.Default.PhotoCamera,
+                            contentDescription = "Снять фото в зашифрованное хранилище"
+                        )
+                    }
+                    FloatingActionButton(onClick = onNew) {
+                        Icon(Icons.Default.Add, contentDescription = "Создать")
+                    }
                 }
             }
         }
@@ -1167,22 +1210,48 @@ private fun NotesListScreen(
                                     translationY = if (draggedId == note.id) dragOffset else 0f
                                     shadowElevation = if (draggedId == note.id) 12.dp.toPx() else 0f
                                 },
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            border = BorderStroke(
+                                if (note.id in selectedNoteIds) 1.5.dp else 1.dp,
+                                if (note.id in selectedNoteIds) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outlineVariant
+                            )
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (selectionMode) {
+                                    Checkbox(
+                                        checked = note.id in selectedNoteIds,
+                                        onCheckedChange = { checked ->
+                                            selectedNoteIds = if (checked) selectedNoteIds + note.id
+                                                else selectedNoteIds - note.id
+                                        }
+                                    )
+                                }
                                 Column(
                                     Modifier.weight(1f)
-                                        .clickable { onOpen(note) }
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    selectedNoteIds = if (note.id in selectedNoteIds)
+                                                        selectedNoteIds - note.id else selectedNoteIds + note.id
+                                                } else onOpen(note)
+                                            },
+                                            onLongClick = {
+                                                selectedNoteIds = selectedNoteIds + note.id
+                                            }
+                                        )
                                         .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
                                     Text(
                                         note.title.ifBlank { "Без названия" },
                                         style = MaterialTheme.typography.titleMedium
                                     )
-                                    val preview = note.blocks.takeIf { it.isNotEmpty() }?.joinToString(" · ") { block ->
-                                        if (block.type == DocumentBlockType.CHECKLIST) (if (block.checked) "☑ " else "☐ ") + block.text
-                                        else block.text
-                                    }?.trim().orEmpty().ifBlank { note.body.trim() }
+                                    val preview = note.blocks
+                                        .asSequence()
+                                        .filter { it.type == DocumentBlockType.PARAGRAPH }
+                                        .map { it.text.trim() }
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" · ")
+                                        .ifBlank { note.body.trim() }
                                     if (preview.isNotBlank()) {
                                         Spacer(Modifier.height(5.dp))
                                         Text(preview, maxLines = 2,
@@ -1196,7 +1265,7 @@ private fun NotesListScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                Box(
+                                if (!selectionMode) Box(
                                     modifier = Modifier
                                         .size(52.dp)
                                         .pointerInput(note.id) {
@@ -1313,12 +1382,15 @@ private fun NoteEditorScreen(
     isNew: Boolean,
     onAutoSave: (Note, (Result<Unit>) -> Unit) -> Unit,
     onFinish: (Note?, (Result<Unit>) -> Unit) -> Unit,
-    onDeleted: (String, (Result<Unit>) -> Unit) -> Unit,
     onDiscard: () -> Unit
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
     var blocks by remember(note.id) {
-        mutableStateOf(note.blocks.ifEmpty { migrateLegacyDocument(note.kind, note.body, note.textStyles, note.checklist) })
+        mutableStateOf(
+            note.blocks.ifEmpty { migrateLegacyDocument(note.kind, note.body, note.textStyles, note.checklist) }
+                .filter { it.text.isNotBlank() }
+                .ifEmpty { listOf(DocumentBlock()) }
+        )
     }
     var focusNextId by remember(note.id) { mutableStateOf<String?>(null) }
     var activeBlockId by remember(note.id) { mutableStateOf(blocks.firstOrNull()?.id) }
@@ -1326,7 +1398,6 @@ private fun NoteEditorScreen(
     var checklistMode by remember(note.id) {
         mutableStateOf(blocks.firstOrNull()?.type == DocumentBlockType.CHECKLIST)
     }
-    var askDelete by remember { mutableStateOf(false) }
     var dirty by remember(note.id) { mutableStateOf(false) }
     var hasBeenEdited by remember(note.id) { mutableStateOf(false) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
@@ -1356,18 +1427,86 @@ private fun NoteEditorScreen(
         markDirty()
     }
 
-    fun removeChecklistBlock(block: DocumentBlock) {
+    fun removeEditorBlock(block: DocumentBlock) {
         val index = blocks.indexOfFirst { it.id == block.id }
         if (index < 0) return
-        val remaining = blocks.toMutableList().apply { removeAt(index) }
-        val fallback = if (remaining.isEmpty()) DocumentBlock() else null
-        blocks = if (fallback != null) listOf(fallback) else remaining
-        val nextFocus = remaining.getOrNull(index - 1) ?: remaining.getOrNull(index) ?: fallback
-        activeBlockId = nextFocus?.id
-        focusNextId = nextFocus?.id
-        activeSelection = TextRange(nextFocus?.text?.length ?: 0)
-        checklistMode = nextFocus?.type == DocumentBlockType.CHECKLIST
+        // Drop all empty rows at the same time: they are not document content.
+        val previous = blocks.take(index).lastOrNull { it.id != block.id && it.text.isNotBlank() }
+        val next = blocks.drop(index + 1).firstOrNull { it.text.isNotBlank() }
+        val remaining = blocks.filter { it.id != block.id && it.text.isNotBlank() }
+        if (remaining.isEmpty()) {
+            val empty = DocumentBlock(type = DocumentBlockType.PARAGRAPH)
+            blocks = listOf(empty)
+            activeBlockId = empty.id
+            focusNextId = empty.id
+            activeSelection = TextRange.Zero
+            checklistMode = false
+        } else {
+            blocks = remaining
+            val target = previous ?: next ?: remaining.first()
+            val caret = if (previous != null) previous.text.length else 0
+            activeBlockId = target.id
+            focusNextId = target.id
+            activeSelection = TextRange(caret)
+            checklistMode = target.type == DocumentBlockType.CHECKLIST
+        }
         markDirty()
+    }
+
+    fun removeChecklistMarker(block: DocumentBlock) {
+        val index = blocks.indexOfFirst { it.id == block.id }
+        if (index < 0 || block.type != DocumentBlockType.CHECKLIST) return
+        blocks = blocks.toMutableList().apply {
+            this[index] = block.copy(type = DocumentBlockType.PARAGRAPH, checked = false)
+        }
+        checklistMode = false
+        activeBlockId = block.id
+        activeSelection = TextRange.Zero
+        focusNextId = block.id
+        markDirty()
+    }
+
+    fun mergeParagraphWithPrevious(block: DocumentBlock) {
+        val index = blocks.indexOfFirst { it.id == block.id }
+        if (index <= 0) return
+        val previous = blocks[index - 1]
+        val mergedText = previous.text + block.text
+        val mergedStyles = previous.textStyles + block.textStyles.map { style ->
+            style.copy(start = style.start + previous.text.length, end = style.end + previous.text.length)
+        }
+        val merged = previous.copy(text = mergedText, textStyles = mergedStyles)
+        blocks = blocks.toMutableList().apply {
+            this[index - 1] = merged
+            removeAt(index)
+        }
+        activeBlockId = previous.id
+        focusNextId = previous.id
+        activeSelection = TextRange(previous.text.length)
+        checklistMode = previous.type == DocumentBlockType.CHECKLIST
+        markDirty()
+    }
+
+    fun handleBackspaceAtStart(block: DocumentBlock, text: String, selection: TextRange): Boolean {
+        if (selection.start != 0 || selection.end != 0) return false
+        val index = blocks.indexOfFirst { it.id == block.id }
+        if (index < 0) return false
+        if (text.isEmpty()) {
+            if (blocks.size > 1 || block.type == DocumentBlockType.CHECKLIST) {
+                removeEditorBlock(block)
+                return true
+            }
+            return false
+        }
+        if (block.type == DocumentBlockType.CHECKLIST) {
+            // Backspace at the start removes the checklist marker, including on the first row.
+            removeChecklistMarker(block)
+            return true
+        }
+        if (index > 0) {
+            mergeParagraphWithPrevious(block)
+            return true
+        }
+        return false
     }
 
     fun toggleChecklistMode() {
@@ -1391,14 +1530,15 @@ private fun NoteEditorScreen(
     }
 
     fun currentNote(): Note {
-        val bodyBlocks = blocks.filter { it.type == DocumentBlockType.PARAGRAPH }
+        val meaningfulBlocks = blocks.filter { it.text.isNotBlank() }
+        val bodyBlocks = meaningfulBlocks.filter { it.type == DocumentBlockType.PARAGRAPH }
         val legacyBody = bodyBlocks.joinToString("\n") { it.text }
         val legacyStyles = bodyBlocks.firstOrNull()?.textStyles.orEmpty()
-        val legacyChecklist = blocks.filter { it.type == DocumentBlockType.CHECKLIST }
+        val legacyChecklist = meaningfulBlocks.filter { it.type == DocumentBlockType.CHECKLIST }
             .map { ChecklistItem(id = it.id, text = it.text, checked = it.checked) }
         return note.copy(
             title = title.trim(), body = legacyBody, textStyles = legacyStyles,
-            checklist = legacyChecklist, blocks = blocks, kind = NoteKind.NOTE,
+            checklist = legacyChecklist, blocks = meaningfulBlocks, kind = NoteKind.NOTE,
             updatedAt = if (hasBeenEdited) editedAt else note.updatedAt
         )
     }
@@ -1452,17 +1592,21 @@ private fun NoteEditorScreen(
     }
 
     BackHandler { finishEditing() }
-    if (askDelete) AlertDialog(
-        onDismissRequest = { askDelete = false }, title = { Text("Удалить заметку?") },
-        text = { Text("Это действие нельзя отменить.") },
-        confirmButton = { TextButton(onClick = {
-            askDelete = false; saveStatus = "Удаление…"
-            onDeleted(note.id) { result -> if (result.isFailure) saveStatus = "Не удалось удалить запись. Она осталась в хранилище." }
-        }) { Text("Удалить") } },
-        dismissButton = { TextButton(onClick = { askDelete = false }) { Text("Отмена") } }
-    )
-
     val characterCount = blocks.sumOf { it.text.length }
+    val context = LocalContext.current
+    fun copyWholeNote() {
+        val copiedText = buildString {
+            if (title.isNotBlank()) append(title.trim())
+            blocks.filter { it.text.isNotBlank() }.forEach { block ->
+                if (isNotEmpty()) append('\n')
+                if (block.type == DocumentBlockType.CHECKLIST) append("- ")
+                append(block.text)
+            }
+        }
+        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Заметка", copiedText))
+        Toast.makeText(context, "Заметка скопирована", Toast.LENGTH_SHORT).show()
+    }
     val dateLabel = remember(editedAt) {
         SimpleDateFormat("d MMMM HH:mm", Locale("ru")).format(Date(editedAt))
     }
@@ -1470,9 +1614,8 @@ private fun NoteEditorScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (isNew) "Новая заметка" else "Заметка") },
-                navigationIcon = { IconButton(onClick = ::finishEditing) { Icon(Icons.Default.ArrowBack, "Назад") } },
-                actions = { if (!isNew) IconButton(onClick = { askDelete = true }) { Icon(Icons.Default.Delete, "Удалить") } }
+                title = {},
+                navigationIcon = { IconButton(onClick = ::finishEditing) { Icon(Icons.Default.ArrowBack, "Назад") } }
             )
         },
         bottomBar = {
@@ -1507,11 +1650,14 @@ private fun NoteEditorScreen(
                     ) { Text("I", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp) }
                     IconButton(onClick = ::toggleChecklistMode) {
                         Icon(
-                            Icons.Default.CheckBox,
-                            contentDescription = if (checklistMode) "Обычный текст" else "Чек-лист",
+                            Icons.Default.CheckBoxOutlineBlank,
+                            contentDescription = "Добавить чек-лист",
                             tint = if (checklistMode) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    IconButton(onClick = ::copyWholeNote) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "Копировать всю заметку")
                     }
                 }
             }
@@ -1576,7 +1722,7 @@ private fun NoteEditorScreen(
                     }
 
                     if (block.type == DocumentBlockType.PARAGRAPH) {
-                        var value by remember(block.id, block.textStyles) {
+                        var value by remember(block.id, block.text, block.textStyles, focusNextId == block.id) {
                             mutableStateOf(TextFieldValue(buildAnnotatedString {
                                 append(block.text)
                                 block.textStyles.forEach { style ->
@@ -1589,7 +1735,7 @@ private fun NoteEditorScreen(
                                         ), start, end
                                     )
                                 }
-                            }, selection = activeSelection))
+                            }, selection = if (activeBlockId == block.id) activeSelection else TextRange(block.text.length)))
                         }
                         BasicTextField(
                             value = value,
@@ -1633,6 +1779,8 @@ private fun NoteEditorScreen(
                                         markDirty()
                                     }
                                     checklistMode = false
+                                } else if (next.text.isEmpty() && block.text.isNotEmpty() && blocks.size > 1) {
+                                    removeEditorBlock(block)
                                 } else {
                                     value = next
                                     activeBlockId = block.id
@@ -1651,10 +1799,10 @@ private fun NoteEditorScreen(
                             textStyle = MaterialTheme.typography.bodyLarge.copy(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 fontSize = 18.sp,
-                                lineHeight = 25.sp
+                                lineHeight = 22.sp
                             ),
                             modifier = Modifier.fillMaxWidth()
-                                .defaultMinSize(minHeight = 42.dp)
+                                .defaultMinSize(minHeight = 30.dp)
                                 .focusRequester(focusRequester)
                                 .onFocusChanged { state ->
                                     if (state.isFocused) {
@@ -1662,7 +1810,12 @@ private fun NoteEditorScreen(
                                         checklistMode = false
                                     }
                                 }
-                                .padding(vertical = 7.dp),
+                                .padding(vertical = 2.dp)
+                                .onPreviewKeyEvent { event ->
+                                    if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace) {
+                                        handleBackspaceAtStart(block, value.text, value.selection)
+                                    } else false
+                                },
                             decorationBox = { inner -> inner() }
                         )
                     } else {
@@ -1674,7 +1827,7 @@ private fun NoteEditorScreen(
                                 checked = block.checked,
                                 onCheckedChange = { updateBlock(block.copy(checked = it)) }
                             )
-                            var taskValue by remember(block.id, block.textStyles) {
+                            var taskValue by remember(block.id, block.text, block.textStyles, focusNextId == block.id) {
                                 mutableStateOf(TextFieldValue(buildAnnotatedString {
                                     append(block.text)
                                     block.textStyles.forEach { style ->
@@ -1693,9 +1846,8 @@ private fun NoteEditorScreen(
                                 value = taskValue,
                                 onValueChange = { next ->
                                     if (next.text.isEmpty() && block.text.isNotEmpty()) {
-                                        // A checklist marker belongs to its text row. Erasing the row
-                                        // removes both instead of leaving an empty checkbox behind.
-                                        removeChecklistBlock(block)
+                                        // Empty checklist rows disappear together with their marker.
+                                        removeEditorBlock(block)
                                     } else if (next.text.contains('\n')) {
                                         val parts = next.text.split('\n')
                                         val firstText = parts.first()
@@ -1786,18 +1938,8 @@ private fun NoteEditorScreen(
                                 modifier = Modifier.weight(1f)
                                     .focusRequester(focusRequester)
                                     .onPreviewKeyEvent { event ->
-                                        val atTextStart = taskValue.selection.collapsed && taskValue.selection.start == 0
-                                        if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace && atTextStart) {
-                                            if (taskValue.text.isEmpty()) {
-                                                removeChecklistBlock(block)
-                                            } else {
-                                                // Backspace immediately before the text removes the
-                                                // checklist marker, just like deleting a list prefix.
-                                                updateBlock(block.copy(type = DocumentBlockType.PARAGRAPH, checked = false))
-                                                checklistMode = false
-                                                activeBlockId = block.id
-                                            }
-                                            true
+                                        if (event.type == KeyEventType.KeyDown && event.key == Key.Backspace) {
+                                            handleBackspaceAtStart(block, taskValue.text, taskValue.selection)
                                         } else false
                                     }
                                     .onFocusChanged { state ->
