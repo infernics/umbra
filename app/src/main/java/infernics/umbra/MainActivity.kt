@@ -1397,18 +1397,46 @@ internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003\u2002"
 internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003\u2002"
 internal const val NOTE_CHECKBOX_MARKER_LENGTH = 4
 
-private data class EditorTypingFormat(
+internal data class EditorTypingFormat(
     val bold: Boolean = false,
     val italic: Boolean = false,
     val underline: Boolean = false,
     val strikethrough: Boolean = false
 )
 
-private data class EditorTextChange(
+internal data class EditorTextChange(
     val start: Int,
     val oldEnd: Int,
     val newEnd: Int
 )
+
+/**
+ * Changes the persistent typing style independently from the style already
+ * present at the caret. This state remains active until the same toolbar
+ * button is pressed again.
+ */
+internal fun toggleEditorTypingFormat(
+    current: EditorTypingFormat,
+    formatName: String
+): EditorTypingFormat = when (formatName) {
+    "bold" -> current.copy(bold = !current.bold)
+    "italic" -> current.copy(italic = !current.italic)
+    "underline" -> current.copy(underline = !current.underline)
+    "strike" -> current.copy(strikethrough = !current.strikethrough)
+    else -> current
+}
+
+internal fun setEditorTypingFormat(
+    current: EditorTypingFormat,
+    formatName: String,
+    enabled: Boolean
+): EditorTypingFormat = when (formatName) {
+    "bold" -> current.copy(bold = enabled)
+    "italic" -> current.copy(italic = enabled)
+    "underline" -> current.copy(underline = enabled)
+    "strike" -> current.copy(strikethrough = enabled)
+    else -> current
+}
 
 private fun editorLineStartAt(text: String, offset: Int): Int {
     if (offset <= 0 || text.isEmpty()) return 0
@@ -1438,6 +1466,38 @@ private fun findEditorTextChange(oldText: String, newText: String): EditorTextCh
     ) suffix++
 
     return EditorTextChange(prefix, oldText.length - suffix, newText.length - suffix)
+}
+
+/**
+ * BasicTextField/IME updates may return the changed text without the old rich
+ * spans. Re-map the previous spans around the edited range, then the active
+ * typing mode is applied to the newly inserted characters separately.
+ */
+internal fun mergeEditorSpanStyles(
+    previous: AnnotatedString,
+    newText: String,
+    change: EditorTextChange
+): AnnotatedString = buildAnnotatedString {
+    append(newText)
+    val start = change.start.coerceIn(0, previous.length)
+    val oldEnd = change.oldEnd.coerceIn(start, previous.length)
+    val delta = change.newEnd - change.oldEnd
+
+    previous.spanStyles.forEach { range ->
+        // Portion which stays to the left of the edit.
+        val leftStart = range.start.coerceIn(0, start)
+        val leftEnd = minOf(range.end, start)
+        if (leftEnd > leftStart) addStyle(range.item, leftStart, leftEnd)
+
+        // Portion which stays to the right of the edit shifts by the text delta.
+        val rightStart = maxOf(range.start, oldEnd)
+        val rightEnd = range.end
+        if (rightEnd > rightStart) {
+            val mappedStart = (rightStart + delta).coerceIn(0, newText.length)
+            val mappedEnd = (rightEnd + delta).coerceIn(mappedStart, newText.length)
+            if (mappedEnd > mappedStart) addStyle(range.item, mappedStart, mappedEnd)
+        }
+    }
 }
 
 private fun formatAt(annotated: AnnotatedString, requestedOffset: Int): EditorTypingFormat {
@@ -1535,6 +1595,8 @@ internal fun buildEditorBody(
         append(block.text)
         if (block.checked && length > textStart) {
             addStyle(SpanStyle(color = checkedTextColor), textStart, length)
+            // Base decoration covers text runs without an explicit user style.
+            addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), textStart, length)
         }
         block.textStyles.forEach { style ->
             val start = (textStart + style.start).coerceIn(textStart, length)
@@ -1542,7 +1604,7 @@ internal fun buildEditorBody(
             if (end > start) {
                 val decorations = buildList {
                     if (style.underline) add(TextDecoration.Underline)
-                    if (style.strikethrough) add(TextDecoration.LineThrough)
+                    if (style.strikethrough || block.checked) add(TextDecoration.LineThrough)
                 }
                 addStyle(
                     SpanStyle(
@@ -1586,12 +1648,23 @@ internal fun editorBlocksFromValue(
         val contentStart = lineStart + markerLength
         val content = text.substring(contentStart, lineEnd)
         val previous = previousBlocks.getOrNull(lineIndex)
+        // If a checked row has just been unchecked, the incoming AnnotatedString
+        // still carries the old checkbox-derived strike-through. Strip it on both
+        // sides of the state transition so the text returns to its saved formatting.
+        val stripCheckboxDerivedStrike = checked || previous?.checked == true
         result += DocumentBlock(
             id = previous?.id ?: DocumentBlock().id,
             type = if (checklist) DocumentBlockType.CHECKLIST else DocumentBlockType.PARAGRAPH,
             text = content,
             checked = checked,
-            textStyles = stylesFromAnnotatedString(value, contentStart, lineEnd)
+            // Checked rows get a visual-only line-through in buildEditorBody.
+            // Do not save that derived decoration as a user-applied style, or it
+            // would remain after the checkbox is unchecked.
+            textStyles = stylesFromAnnotatedString(value, contentStart, lineEnd).map { style ->
+                if (stripCheckboxDerivedStrike) style.copy(strikethrough = false) else style
+            }.filter { style ->
+                style.bold || style.italic || style.underline || style.strikethrough
+            }
         )
         lineIndex++
         if (newline < 0) break
@@ -1600,7 +1673,7 @@ internal fun editorBlocksFromValue(
     return result.ifEmpty { listOf(DocumentBlock()) }
 }
 
-private fun applyTypingFormat(
+internal fun applyTypingFormat(
     source: AnnotatedString,
     start: Int,
     end: Int,
@@ -1905,12 +1978,11 @@ private fun NoteEditorScreen(
     fun toggleTextFormat(formatName: String) {
         val selection = bodyValue.selection
         if (selection.min == selection.max) {
-            typingFormat = when (formatName) {
-                "bold" -> typingFormat.copy(bold = !typingFormat.bold)
-                "italic" -> typingFormat.copy(italic = !typingFormat.italic)
-                "underline" -> typingFormat.copy(underline = !typingFormat.underline)
-                else -> typingFormat.copy(strikethrough = !typingFormat.strikethrough)
-            }
+            // With a caret only, this toggles the persistent input mode. The
+            // mode is consumed by every subsequent inserted range until toggled
+            // off, instead of formatting the character immediately before caret.
+            typingFormat = toggleEditorTypingFormat(typingFormat, formatName)
+            bodyFocusRequester.requestFocus()
             return
         }
 
@@ -1930,12 +2002,10 @@ private fun NoteEditorScreen(
         blocks = parsed
         val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
         bodyValue = TextFieldValue(rendered, selection = selection)
-        typingFormat = when (formatName) {
-            "bold" -> typingFormat.copy(bold = !currentlyEnabled)
-            "italic" -> typingFormat.copy(italic = !currentlyEnabled)
-            "underline" -> typingFormat.copy(underline = !currentlyEnabled)
-            else -> typingFormat.copy(strikethrough = !currentlyEnabled)
-        }
+        // Keep the toggled mode active for text typed immediately after the
+        // selected range. A second press switches that mode back off.
+        typingFormat = setEditorTypingFormat(currentAtStart, formatName, !currentlyEnabled)
+        bodyFocusRequester.requestFocus()
         markDirty()
     }
 
@@ -2158,7 +2228,21 @@ private fun NoteEditorScreen(
                                 bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
                         } else {
                             val change = findEditorTextChange(bodyValue.text, next.text)
-                            val formatted = applyTypingFormat(next.annotatedString, change.start, change.newEnd, typingFormat)
+                            // Preserve styles on unchanged text even when the IME
+                            // returns a plain AnnotatedString with old spans stripped.
+                            // Then style the entire newly inserted range with the
+                            // persistent B/I/U/S input mode.
+                            val preservedStyles = mergeEditorSpanStyles(
+                                bodyValue.annotatedString,
+                                next.text,
+                                change
+                            )
+                            val formatted = applyTypingFormat(
+                                preservedStyles,
+                                change.start,
+                                change.newEnd,
+                                typingFormat
+                            )
                             val (withChecklistPrefixes, insertedPositions) =
                                 if (checklistMode) addChecklistPrefixesToNewLines(formatted, change.start, change.newEnd)
                                 else formatted to emptyList()
@@ -2790,9 +2874,7 @@ private fun SettingsScreen(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
-            Text("Umbra · версия 1.4.26", style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("Пакет: infernics.umbra", style = MaterialTheme.typography.labelSmall,
+            Text("Umbra · версия 1.4.27", style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(22.dp))
             Text("Внешний вид", style = MaterialTheme.typography.titleMedium)
@@ -2897,11 +2979,6 @@ private fun SettingsScreen(
             Spacer(Modifier.height(26.dp))
             Text("Автоблокировка", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(6.dp))
-            Text(
-                "Выберите задержку блокировки после сворачивания. При значении «Никогда» приложение останется открытым, пока Android не завершит его процесс; после перезапуска пароль потребуется снова.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall
-            )
             Spacer(Modifier.height(10.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2960,14 +3037,24 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(backupStatus!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
             }
-            Spacer(Modifier.height(25.dp))
-            Text("Хранилище", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Заметки и файлы хранятся в зашифрованном виде в приватной памяти приложения. При экстренной очистке приложение уничтожает ключевые материалы и очищает внутренние данные. Физическое стирание старых блоков flash-памяти не может быть гарантировано обычным приложением Android.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium
+            Spacer(Modifier.height(28.dp))
+            Spacer(
+                Modifier.fillMaxWidth().height(1.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
             )
+            Spacer(Modifier.height(12.dp))
+            TextButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://infernics.ru")))
+                    }.onFailure {
+                        message = "Не удалось открыть infernics.ru. Проверьте подключение к интернету."
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Поддержать разработчика")
+            }
         }
     }
 }

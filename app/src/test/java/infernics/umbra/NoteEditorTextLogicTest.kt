@@ -6,6 +6,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -190,6 +191,117 @@ class NoteEditorTextLogicTest {
 
         assertEquals("Before", normalized.text)
         assertEquals("Before".length, normalized.selection.end)
+    }
+
+    @Test
+    fun activeTypingStyleAppliesToFollowingInputUntilToggledOff() {
+        val normal = EditorTypingFormat()
+        val boldMode = toggleEditorTypingFormat(normal, "bold")
+        assertTrue(boldMode.bold)
+
+        // Simulate separate IME callbacks for each typed character rather than
+        // one bulk insertion: every character in the active mode must retain it.
+        val first = applyTypingFormat(AnnotatedString("a"), 0, 1, boldMode)
+        val secondRaw = AnnotatedString.Builder().apply { append(first); append("b") }.toAnnotatedString()
+        val second = applyTypingFormat(secondRaw, 1, 2, boldMode)
+        val thirdRaw = AnnotatedString.Builder().apply { append(second); append("c") }.toAnnotatedString()
+        val third = applyTypingFormat(thirdRaw, 2, 3, boldMode)
+
+        val turnedOff = toggleEditorTypingFormat(boldMode, "bold")
+        val fourthRaw = AnnotatedString.Builder().apply { append(third); append("!") }.toAnnotatedString()
+        val finalValue = applyTypingFormat(fourthRaw, 3, 4, turnedOff)
+        val styles = editorBlocksFromValue(finalValue, emptyList()).single().textStyles
+
+        assertTrue(styles.any { it.start == 0 && it.end == 3 && it.bold })
+        assertTrue(styles.any { it.start == 3 && it.end == 4 && !it.bold })
+    }
+
+    @Test
+    fun selectedTextFormattingAlsoSetsTheFollowingTypingMode() {
+        val initial = EditorTypingFormat(italic = true)
+        val enabled = setEditorTypingFormat(initial, "bold", true)
+        assertTrue(enabled.bold)
+        assertTrue(enabled.italic)
+
+        val toggledOff = setEditorTypingFormat(enabled, "bold", false)
+        assertFalse(toggledOff.bold)
+        assertTrue(toggledOff.italic)
+    }
+
+    @Test
+    fun checkedChecklistTextIsStruckButTheDerivedStrikeIsNotSavedAsUserFormatting() {
+        val checkedBlock = DocumentBlock(
+            type = DocumentBlockType.CHECKLIST,
+            text = "Сделать",
+            checked = true
+        )
+        val checkedBody = buildEditorBody(listOf(checkedBlock), Color.Blue, Color.Gray)
+        val textStart = NOTE_CHECKBOX_MARKER_LENGTH
+
+        assertTrue(checkedBody.spanStyles.any { range ->
+            range.start <= textStart && range.end >= textStart + "Сделать".length &&
+                range.item.textDecoration?.contains(TextDecoration.LineThrough) == true
+        })
+
+        val parsedChecked = editorBlocksFromValue(checkedBody, listOf(checkedBlock)).single()
+        assertTrue(parsedChecked.checked)
+        assertFalse(parsedChecked.textStyles.any { it.strikethrough })
+
+        // Simulate changing only the checkbox marker back to unchecked while
+        // the old checked-state span is still present in the text field value.
+        val uncheckedMarkerBody = AnnotatedString.Builder().apply {
+            append(NOTE_CHECKBOX_EMPTY)
+            append(checkedBody.subSequence(textStart, checkedBody.length))
+        }.toAnnotatedString()
+        val parsedUnchecked = editorBlocksFromValue(
+            uncheckedMarkerBody,
+            listOf(checkedBlock)
+        ).single()
+        assertFalse(parsedUnchecked.checked)
+        assertFalse(parsedUnchecked.textStyles.any { it.strikethrough })
+
+        val uncheckedBody = buildEditorBody(
+            listOf(parsedUnchecked), Color.Blue, Color.Gray
+        )
+        assertFalse(uncheckedBody.spanStyles.any { range ->
+            range.item.textDecoration?.contains(TextDecoration.LineThrough) == true
+        })
+    }
+
+    @Test
+    fun typingFormatSurvivesImeUpdatesThatDropPreviousSpanStyles() {
+        val bold = toggleEditorTypingFormat(EditorTypingFormat(), "bold")
+        val first = applyTypingFormat(AnnotatedString("a"), 0, 1, bold)
+
+        // The IME reports the next value as plain text, losing the existing span.
+        val rawNextText = "ab"
+        val merged = mergeEditorSpanStyles(
+            first,
+            rawNextText,
+            EditorTextChange(start = 1, oldEnd = 1, newEnd = 2)
+        )
+        val formatted = applyTypingFormat(merged, 1, 2, bold)
+        val block = editorBlocksFromValue(formatted, emptyList()).single()
+
+        assertTrue(block.textStyles.any { it.start == 0 && it.end == 2 && it.bold })
+    }
+
+    @Test
+    fun insertingPlainTextDoesNotEraseStylesOnEitherSideOfTheInsertion() {
+        val bold = toggleEditorTypingFormat(EditorTypingFormat(), "bold")
+        val previous = applyTypingFormat(AnnotatedString("abcd"), 0, 4, bold)
+        val newText = "abXcd"
+        val merged = mergeEditorSpanStyles(
+            previous,
+            newText,
+            EditorTextChange(start = 2, oldEnd = 2, newEnd = 3)
+        )
+        val plainInsertion = applyTypingFormat(merged, 2, 3, EditorTypingFormat())
+        val styles = editorBlocksFromValue(plainInsertion, emptyList()).single().textStyles
+
+        assertTrue(styles.any { it.start == 0 && it.end == 2 && it.bold })
+        assertTrue(styles.any { it.start == 2 && it.end == 3 && !it.bold })
+        assertTrue(styles.any { it.start == 3 && it.end == 5 && it.bold })
     }
 
 }
