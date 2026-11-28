@@ -1502,6 +1502,7 @@ private fun NoteEditorScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsScreen(
     activity: MainActivity,
