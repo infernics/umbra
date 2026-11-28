@@ -15,6 +15,16 @@ data class ChecklistItem(
 
 enum class NoteKind { NOTE, LIST }
 
+enum class DocumentBlockType { PARAGRAPH, CHECKLIST }
+
+data class DocumentBlock(
+    val id: String = UUID.randomUUID().toString(),
+    val type: DocumentBlockType = DocumentBlockType.PARAGRAPH,
+    val text: String = "",
+    val checked: Boolean = false,
+    val textStyles: List<NoteTextStyle> = emptyList()
+)
+
 data class NoteTextStyle(
     val start: Int,
     val end: Int,
@@ -28,12 +38,25 @@ data class Note(
     val body: String = "",
     val textStyles: List<NoteTextStyle> = emptyList(),
     val checklist: List<ChecklistItem> = emptyList(),
+    val blocks: List<DocumentBlock> = emptyList(),
     val kind: NoteKind = NoteKind.NOTE,
     val updatedAt: Long = System.currentTimeMillis(),
     
     val sortOrder: Long = Long.MAX_VALUE
 )
 
+
+
+internal fun migrateLegacyDocument(
+    kind: NoteKind,
+    body: String,
+    textStyles: List<NoteTextStyle>,
+    checklist: List<ChecklistItem>
+): List<DocumentBlock> = buildList {
+    if (body.isNotBlank() || kind == NoteKind.NOTE) add(DocumentBlock(text = body, textStyles = textStyles))
+    checklist.forEach { add(DocumentBlock(type = DocumentBlockType.CHECKLIST, text = it.text, checked = it.checked)) }
+    if (isEmpty() && kind == NoteKind.LIST) add(DocumentBlock(type = DocumentBlockType.CHECKLIST))
+}
 
 internal fun swapNotePositions(notes: List<Note>, draggedId: String, targetId: String): List<Note> {
     val draggedIndex = notes.indexOfFirst { it.id == draggedId }
@@ -109,18 +132,41 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                             }
                         }
                     }
+                    val blocksJson = json.optJSONArray("blocks")
+                    val documentBlocks = if (blocksJson != null) buildList {
+                        for (index in 0 until blocksJson.length()) {
+                            val block = blocksJson.optJSONObject(index) ?: continue
+                            val blockStyles = block.optJSONArray("textStyles") ?: JSONArray()
+                            val parsedStyles = buildList {
+                                for (styleIndex in 0 until blockStyles.length()) {
+                                    val style = blockStyles.optJSONObject(styleIndex) ?: continue
+                                    val start = style.optInt("start", -1)
+                                    val end = style.optInt("end", -1)
+                                    if (start >= 0 && end > start) add(NoteTextStyle(start, end, style.optBoolean("bold"), style.optBoolean("italic")))
+                                }
+                            }
+                            add(DocumentBlock(
+                                id = block.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                type = if (block.optString("type") == "CHECKLIST") DocumentBlockType.CHECKLIST else DocumentBlockType.PARAGRAPH,
+                                text = block.optString("text", ""),
+                                checked = block.optBoolean("checked", false),
+                                textStyles = parsedStyles
+                            ))
+                        }
+                    } else migrateLegacyDocument(kind, json.optString("body", ""), textStyles, checklist)
                     Note(
                         id = expectedId,
                         title = json.optString("title", ""),
                         body = json.optString("body", ""),
                         textStyles = textStyles,
                         checklist = checklist,
+                        blocks = documentBlocks,
                         kind = kind,
                         updatedAt = updatedAt,
                         sortOrder = json.optLong("sortOrder", Long.MAX_VALUE)
                     ).also { note ->
                         
-                        if (legacyRecord) runCatching { writeNote(note, file) }
+                        if (legacyRecord || blocksJson == null) runCatching { writeNote(note, file) }
                     }
                 }.getOrNull()
             }
@@ -177,12 +223,24 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                     .put("bold", style.bold).put("italic", style.italic))
             }
         }
+        val blocksJson = JSONArray().apply {
+            note.blocks.forEach { block ->
+                val blockStyles = JSONArray().apply {
+                    block.textStyles.forEach { style ->
+                        put(JSONObject().put("start", style.start).put("end", style.end).put("bold", style.bold).put("italic", style.italic))
+                    }
+                }
+                put(JSONObject().put("id", block.id).put("type", block.type.name).put("text", block.text)
+                    .put("checked", block.checked).put("textStyles", blockStyles))
+            }
+        }
         val json = JSONObject()
             .put("id", note.id)
             .put("title", note.title)
             .put("body", note.body)
             .put("textStyles", stylesJson)
             .put("checklist", checklistJson)
+            .put("blocks", blocksJson)
             .put("kind", note.kind.name)
             .put("updatedAt", note.updatedAt)
             .put("sortOrder", note.sortOrder)

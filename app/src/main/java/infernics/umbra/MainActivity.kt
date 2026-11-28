@@ -105,6 +105,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
@@ -1013,7 +1014,8 @@ private fun NotesHomeScreen(
             onNew = { kind ->
                 editing = Note(
                     kind = kind,
-                    checklist = if (kind == NoteKind.LIST) listOf(ChecklistItem()) else emptyList()
+                    checklist = if (kind == NoteKind.LIST) listOf(ChecklistItem()) else emptyList(),
+                    blocks = if (kind == NoteKind.LIST) listOf(DocumentBlock(type = DocumentBlockType.CHECKLIST)) else listOf(DocumentBlock())
                 )
                 editingIsNew = true
             },
@@ -1202,11 +1204,10 @@ private fun NotesListScreen(
                                             )
                                         }
                                     }
-                                    val preview = if (note.kind == NoteKind.LIST) {
-                                        val tasks = note.checklist.filter { it.text.isNotBlank() }
-                                        if (tasks.isEmpty()) "Пустой список"
-                                        else "${tasks.count { it.checked }}/${tasks.size} выполнено"
-                                    } else note.body.trim()
+                                    val preview = note.blocks.takeIf { it.isNotEmpty() }?.joinToString(" · ") { block ->
+                                        if (block.type == DocumentBlockType.CHECKLIST) (if (block.checked) "☑ " else "☐ ") + block.text
+                                        else block.text
+                                    }?.trim().orEmpty().ifBlank { note.body.trim() }
                                     if (preview.isNotBlank()) {
                                         Spacer(Modifier.height(5.dp))
                                         Text(preview, maxLines = 2,
@@ -1294,48 +1295,19 @@ private fun NoteEditorScreen(
     onDiscard: () -> Unit
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
-    var bodyValue by remember(note.id) {
-        mutableStateOf(
-            TextFieldValue(
-                buildAnnotatedString {
-                    append(note.body)
-                    note.textStyles.forEach { style ->
-                        val start = style.start.coerceIn(0, note.body.length)
-                        val end = style.end.coerceIn(start, note.body.length)
-                        if (end > start) addStyle(
-                            SpanStyle(
-                                fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
-                                fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic else androidx.compose.ui.text.font.FontStyle.Normal
-                            ),
-                            start,
-                            end
-                        )
-                    }
-                }
-            )
-        )
-    }
-    val body = bodyValue.text
-    var checklist by remember(note.id) {
-        mutableStateOf(
-            if (note.kind == NoteKind.LIST) {
-                val legacyBody = note.body.trim()
-                when {
-                    legacyBody.isNotEmpty() -> listOf(ChecklistItem(text = legacyBody)) + note.checklist
-                    note.checklist.isEmpty() -> listOf(ChecklistItem())
-                    else -> note.checklist
-                }
-            } else note.checklist
-        )
+    var blocks by remember(note.id) {
+        mutableStateOf(note.blocks.ifEmpty { migrateLegacyDocument(note.kind, note.body, note.textStyles, note.checklist) })
     }
     var focusNextId by remember(note.id) { mutableStateOf<String?>(null) }
+    var activeBlockId by remember(note.id) { mutableStateOf(blocks.firstOrNull()?.id) }
+    var activeSelection by remember(note.id) { mutableStateOf(TextRange.Zero) }
     var askDelete by remember { mutableStateOf(false) }
     var dirty by remember(note.id) { mutableStateOf(false) }
     var hasBeenEdited by remember(note.id) { mutableStateOf(false) }
-    var saveStatus by remember(note.id) { mutableStateOf("Автосохранение включено") }
+    var saveStatus by remember(note.id) { mutableStateOf("") }
     var editRevision by remember(note.id) { mutableStateOf(0) }
-    val isList = note.kind == NoteKind.LIST
-    val visibleTasks = checklist.filter { it.text.isNotBlank() }
+    var formatToggleBold by remember(note.id) { mutableStateOf(false) }
+    var formatToggleItalic by remember(note.id) { mutableStateOf(false) }
 
     fun markDirty() {
         dirty = true
@@ -1344,70 +1316,69 @@ private fun NoteEditorScreen(
         saveStatus = "Есть несохранённые изменения"
     }
 
+    fun updateBlock(updated: DocumentBlock) {
+        blocks = blocks.map { if (it.id == updated.id) updated else it }
+        markDirty()
+    }
+
+    fun insertBlockAfter(id: String, type: DocumentBlockType, text: String = "", checked: Boolean = false) {
+        val index = blocks.indexOfFirst { it.id == id }.let { if (it < 0) blocks.lastIndex else it }
+        val newBlock = DocumentBlock(type = type, text = text, checked = checked)
+        blocks = blocks.toMutableList().apply { add((index + 1).coerceAtMost(size), newBlock) }
+        focusNextId = newBlock.id
+        activeBlockId = newBlock.id
+        markDirty()
+    }
+
+    fun addChecklist() {
+        val anchor = activeBlockId ?: blocks.lastOrNull()?.id
+        if (anchor == null) {
+            val block = DocumentBlock(type = DocumentBlockType.CHECKLIST)
+            blocks = listOf(block)
+            focusNextId = block.id
+            activeBlockId = block.id
+        } else insertBlockAfter(anchor, DocumentBlockType.CHECKLIST)
+    }
+
     fun currentNote(): Note {
-        val savedChecklist = if (isList) checklist.filter { it.text.isNotBlank() } else emptyList()
-        val savedBody = if (isList) "" else body
+        val bodyBlocks = blocks.filter { it.type == DocumentBlockType.PARAGRAPH }
+        val legacyBody = bodyBlocks.joinToString("\n") { it.text }
+        val legacyStyles = bodyBlocks.firstOrNull()?.textStyles.orEmpty()
+        val legacyChecklist = blocks.filter { it.type == DocumentBlockType.CHECKLIST }
+            .map { ChecklistItem(id = it.id, text = it.text, checked = it.checked) }
         return note.copy(
-            title = title.trim(),
-            body = savedBody,
-            textStyles = if (isList) emptyList() else bodyValue.annotatedString.spanStyles.mapNotNull { range ->
-                val bold = range.item.fontWeight == FontWeight.Bold
-                val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
-                if ((bold || italic) && range.end > range.start) {
-                    NoteTextStyle(range.start, range.end, bold, italic)
-                } else null
-            },
-            checklist = savedChecklist,
+            title = title.trim(), body = legacyBody, textStyles = legacyStyles,
+            checklist = legacyChecklist, blocks = blocks, kind = NoteKind.NOTE,
             updatedAt = if (hasBeenEdited) System.currentTimeMillis() else note.updatedAt
         )
     }
 
-    fun appendChecklistRow() {
-        val newItem = ChecklistItem()
-        checklist = checklist + newItem
-        focusNextId = newItem.id
-        markDirty()
-    }
-
     fun finishEditing() {
         val current = currentNote()
-        val hasContent = if (isList) current.checklist.isNotEmpty() else current.body.isNotBlank()
-        if (isNew && current.title.isBlank() && !hasContent) {
-            onDiscard()
-        } else {
+        val hasContent = current.blocks.any { it.text.isNotBlank() } || current.title.isNotBlank()
+        if (isNew && !hasContent) onDiscard() else {
             saveStatus = "Сохранение…"
             onFinish(current) { result ->
-                if (result.isFailure) {
-                    saveStatus = "Не удалось сохранить. Изменения остались в редакторе; попробуйте ещё раз."
-                }
+                if (result.isFailure) saveStatus = "Не удалось сохранить. Изменения остались в редакторе; попробуйте ещё раз."
             }
         }
     }
 
-    
-    LaunchedEffect(title, bodyValue, checklist, dirty, editRevision) {
+    LaunchedEffect(title, blocks, dirty, editRevision) {
         if (!dirty) return@LaunchedEffect
         val candidate = currentNote()
-        if (isNew && candidate.title.isBlank() && candidate.body.isBlank() && candidate.checklist.isEmpty()) {
-            return@LaunchedEffect
-        }
+        if (isNew && candidate.title.isBlank() && candidate.blocks.none { it.text.isNotBlank() }) return@LaunchedEffect
         saveStatus = "Сохранение…"
         val revision = editRevision
         delay(400)
         onAutoSave(candidate) { result ->
             if (revision == editRevision) {
-                if (result.isSuccess) {
-                    dirty = false
-                    saveStatus = "Сохранено"
-                } else {
-                    dirty = true
-                    saveStatus = "Не удалось сохранить. Изменения остаются в редакторе; измените текст или выйдите и вернитесь, чтобы повторить попытку."
-                }
+                if (result.isSuccess) { dirty = false; saveStatus = "Сохранено" }
+                else { dirty = true; saveStatus = "Не удалось сохранить. Изменения остаются в редакторе; измените текст или повторите попытку." }
             }
         }
     }
 
-    
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestCandidate by rememberUpdatedState(currentNote())
     val latestDirty by rememberUpdatedState(dirty)
@@ -1420,13 +1391,8 @@ private fun NoteEditorScreen(
                 val revision = latestRevision
                 latestAutoSave(latestCandidate) { result ->
                     if (revision == latestRevision) {
-                        if (result.isSuccess) {
-                            dirty = false
-                            saveStatus = "Сохранено"
-                        } else {
-                            dirty = true
-                            saveStatus = "Не удалось сохранить изменения перед сворачиванием приложения."
-                        }
+                        if (result.isSuccess) { dirty = false; saveStatus = "Сохранено" }
+                        else { dirty = true; saveStatus = "Не удалось сохранить изменения перед сворачиванием приложения." }
                     }
                 }
             }
@@ -1436,264 +1402,106 @@ private fun NoteEditorScreen(
     }
 
     BackHandler { finishEditing() }
-    if (askDelete) {
-        AlertDialog(
-            onDismissRequest = { askDelete = false },
-            title = { Text(if (isList) "Удалить список?" else "Удалить заметку?") },
-            text = { Text("Это действие нельзя отменить.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    askDelete = false
-                    saveStatus = "Удаление…"
-                    onDeleted(note.id) { result ->
-                        if (result.isFailure) {
-                            saveStatus = "Не удалось удалить запись. Она осталась в хранилище."
-                        }
-                    }
-                }) { Text("Удалить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { askDelete = false }) { Text("Отмена") }
-            }
-        )
-    }
+    if (askDelete) AlertDialog(
+        onDismissRequest = { askDelete = false }, title = { Text("Удалить заметку?") },
+        text = { Text("Это действие нельзя отменить.") },
+        confirmButton = { TextButton(onClick = {
+            askDelete = false; saveStatus = "Удаление…"
+            onDeleted(note.id) { result -> if (result.isFailure) saveStatus = "Не удалось удалить запись. Она осталась в хранилище." }
+        }) { Text("Удалить") } },
+        dismissButton = { TextButton(onClick = { askDelete = false }) { Text("Отмена") } }
+    )
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        when {
-                            isNew && isList -> "Новый список"
-                            isNew -> "Новая заметка"
-                            isList -> "Список"
-                            else -> "Заметка"
-                        }
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = ::finishEditing) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Назад")
-                    }
-                },
-                actions = {
-                    if (!isNew) {
-                        IconButton(onClick = { askDelete = true }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить")
-                        }
-                    }
-                }
-            )
-        }
-    ) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 10.dp)
-        ) {
-            BasicTextField(
-                value = title,
-                onValueChange = { title = it; markDirty() },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.headlineSmall.copy(
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.SemiBold
-                ),
+    Scaffold(topBar = {
+        TopAppBar(title = { Text(if (isNew) "Новая заметка" else "Заметка") },
+            navigationIcon = { IconButton(onClick = ::finishEditing) { Icon(Icons.Default.ArrowBack, "Назад") } },
+            actions = { if (!isNew) IconButton(onClick = { askDelete = true }) { Icon(Icons.Default.Delete, "Удалить") } })
+    }) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 10.dp)) {
+            BasicTextField(value = title, onValueChange = { title = it; markDirty() }, singleLine = true,
+                textStyle = MaterialTheme.typography.headlineSmall.copy(color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold),
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (title.isEmpty()) Text(
-                            if (isList) "Название списка" else "Заголовок",
-                            style = MaterialTheme.typography.headlineSmall.copy(
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        )
-                        inner()
-                    }
-                }
-            )
+                decorationBox = { inner -> Box { if (title.isEmpty()) Text("Заголовок", style = MaterialTheme.typography.headlineSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .65f), fontWeight = FontWeight.Bold)); inner() } })
 
-            if (!isList) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val selection = bodyValue.selection
-                    val hasSelection = selection.min < selection.max
-                    TextButton(
-                        enabled = hasSelection,
-                        onClick = {
-                            val start = selection.min
-                            val end = selection.max
-                            val current = bodyValue.annotatedString
-                            val spans = current.spanStyles
-                            val updated = buildAnnotatedString {
-                                append(current.text)
-                                spans.forEach { addStyle(it.item, it.start, it.end) }
-                                addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
-                            }
-                            bodyValue = bodyValue.copy(annotatedString = updated)
-                            markDirty()
-                        }
-                    ) { Text("B", fontWeight = FontWeight.Bold) }
-                    TextButton(
-                        enabled = hasSelection,
-                        onClick = {
-                            val start = selection.min
-                            val end = selection.max
-                            val current = bodyValue.annotatedString
-                            val spans = current.spanStyles
-                            val updated = buildAnnotatedString {
-                                append(current.text)
-                                spans.forEach { addStyle(it.item, it.start, it.end) }
-                                addStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic), start, end)
-                            }
-                            bodyValue = bodyValue.copy(annotatedString = updated)
-                            markDirty()
-                        }
-                    ) { Text("I", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic) }
-                    Spacer(Modifier.weight(1f))
-                    Text("Выделите текст для форматирования", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                BasicTextField(
-                    value = bodyValue,
-                    onValueChange = { bodyValue = it; markDirty() },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = 27.sp
-                    ),
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 240.dp)
-                        .padding(top = 4.dp, bottom = 20.dp),
-                    decorationBox = { inner ->
-                        Box {
-                            if (body.isEmpty()) Text(
-                                "Начните писать…",
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                    lineHeight = 27.sp
-                                )
-                            )
-                            inner()
-                        }
-                    }
-                )
-            } else {
-                Spacer(Modifier.height(10.dp))
-                checklist.forEach { item ->
-                    key(item.id) {
-                        InlineChecklistRow(
-                            item = item,
-                            requestFocus = focusNextId == item.id,
-                            onFocusHandled = { if (focusNextId == item.id) focusNextId = null },
-                            onTextChange = { newText ->
-                                checklist = checklist.map { current ->
-                                    if (current.id == item.id) current.copy(text = newText) else current
-                                }
-                                markDirty()
-                            },
-                            onCheckedChange = { checked ->
-                                checklist = checklist.map { current ->
-                                    if (current.id == item.id) current.copy(checked = checked) else current
-                                }
-                                markDirty()
-                            },
-                            onNext = ::appendChecklistRow,
-                            onDelete = {
-                                checklist = checklist.filterNot { it.id == item.id }
-                                markDirty()
-                            }
-                        )
-                    }
-                }
-                TextButton(onClick = ::appendChecklistRow, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Новая строка")
-                }
-                if (visibleTasks.isNotEmpty()) {
-                    Text(
-                        "${visibleTasks.count { it.checked }} из ${visibleTasks.size} выполнено",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 8.dp, top = 2.dp)
-                    )
-                }
+            Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                val selected = blocks.firstOrNull { it.id == activeBlockId }
+                TextButton(enabled = selected != null && activeSelection.min < activeSelection.max, onClick = {
+                    val block = blocks.firstOrNull { it.id == activeBlockId } ?: return@TextButton
+                    val from = activeSelection.min; val to = activeSelection.max
+                    val styles = block.textStyles.toMutableList()
+                    styles.add(NoteTextStyle(from, to, bold = true))
+                    updateBlock(block.copy(textStyles = styles))
+                }) { Text("B", fontWeight = FontWeight.Bold) }
+                TextButton(enabled = selected != null && activeSelection.min < activeSelection.max, onClick = {
+                    val block = blocks.firstOrNull { it.id == activeBlockId } ?: return@TextButton
+                    updateBlock(block.copy(textStyles = block.textStyles + NoteTextStyle(activeSelection.min, activeSelection.max, italic = true)))
+                }) { Text("I", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic) }
+                TextButton(onClick = ::addChecklist) { Icon(Icons.Default.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Чек-лист") }
             }
 
+            blocks.forEach { block ->
+                key(block.id) {
+                    val focusRequester = remember(block.id) { FocusRequester() }
+                    LaunchedEffect(focusNextId) { if (focusNextId == block.id) { focusRequester.requestFocus(); focusNextId = null } }
+                    if (block.type == DocumentBlockType.PARAGRAPH) {
+                        var value by remember(block.id, block.textStyles) {
+                            mutableStateOf(TextFieldValue(buildAnnotatedString {
+                                append(block.text)
+                                block.textStyles.forEach { style ->
+                                    val start = style.start.coerceIn(0, block.text.length); val end = style.end.coerceIn(start, block.text.length)
+                                    if (end > start) addStyle(SpanStyle(fontWeight = if (style.bold) FontWeight.Bold else null, fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic else null), start, end)
+                                }
+                            }, selection = activeSelection))
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                            BasicTextField(value = value, onValueChange = { next ->
+                                value = next
+                                activeBlockId = block.id; activeSelection = next.selection
+                                updateBlock(block.copy(text = next.text, textStyles = next.annotatedString.spanStyles.mapNotNull { range ->
+                                    val bold = range.item.fontWeight == FontWeight.Bold; val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
+                                    if (bold || italic) NoteTextStyle(range.start, range.end, bold, italic) else null
+                                }))
+                            }, textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface, lineHeight = 27.sp),
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 40.dp).focusRequester(focusRequester).padding(vertical = 5.dp),
+                                decorationBox = { inner -> Box { if (block.text.isEmpty()) Text("Начните писать…", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .6f), style = MaterialTheme.typography.bodyLarge); inner() } })
+                            IconButton(onClick = { blocks = blocks.filterNot { it.id == block.id }; if (blocks.isEmpty()) blocks = listOf(DocumentBlock()); markDirty() }, modifier = Modifier.size(38.dp)) {
+                                Icon(Icons.Default.Delete, "Удалить абзац", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.Top) {
+                            Checkbox(checked = block.checked, onCheckedChange = { updateBlock(block.copy(checked = it)) }, modifier = Modifier.padding(top = 1.dp))
+                            var taskValue by remember(block.id) { mutableStateOf(TextFieldValue(block.text)) }
+                            BasicTextField(value = taskValue, onValueChange = { next ->
+                                if (next.text.contains('\n')) {
+                                    val parts = next.text.split('\n', limit = 2)
+                                    val head = parts.first(); val tail = parts.getOrElse(1) { "" }
+                                    if (head.isBlank() && tail.isBlank()) {
+                                        updateBlock(block.copy(type = DocumentBlockType.PARAGRAPH, checked = false))
+                                        focusNextId = block.id
+                                    } else {
+                                        updateBlock(block.copy(text = head))
+                                        insertBlockAfter(block.id, DocumentBlockType.CHECKLIST, tail)
+                                    }
+                                } else { taskValue = next; activeBlockId = block.id; activeSelection = next.selection; updateBlock(block.copy(text = next.text)) }
+                            }, textStyle = MaterialTheme.typography.bodyLarge.copy(color = if (block.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface, textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None, lineHeight = 27.sp),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next), keyboardActions = KeyboardActions(onNext = {
+                                    if (block.text.isBlank()) updateBlock(block.copy(type = DocumentBlockType.PARAGRAPH, checked = false)) else insertBlockAfter(block.id, DocumentBlockType.CHECKLIST)
+                                }), modifier = Modifier.weight(1f).focusRequester(focusRequester).padding(vertical = 11.dp),
+                                decorationBox = { inner -> Box { if (block.text.isEmpty()) Text("Новый пункт", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .6f)); inner() } })
+                            IconButton(onClick = { blocks = blocks.filterNot { it.id == block.id }; if (blocks.isEmpty()) blocks = listOf(DocumentBlock()); markDirty() }, modifier = Modifier.size(38.dp)) { Icon(Icons.Default.Delete, "Удалить пункт", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
+                        }
+                    }
+                }
+            }
+            TextButton(onClick = { val block = DocumentBlock(); blocks = blocks + block; focusNextId = block.id; activeBlockId = block.id; markDirty() }, modifier = Modifier.fillMaxWidth()) { Text("Новый абзац") }
             Spacer(Modifier.height(18.dp))
-            if (saveStatus.startsWith("Не удалось")) {
-                Text(
-                    saveStatus,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(start = 4.dp)
-                )
-            }
+            if (saveStatus.startsWith("Не удалось")) Text(saveStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(start = 4.dp))
             Spacer(Modifier.height(12.dp))
         }
     }
 }
 
-@Composable
-private fun InlineChecklistRow(
-    item: ChecklistItem,
-    requestFocus: Boolean,
-    onFocusHandled: () -> Unit,
-    onTextChange: (String) -> Unit,
-    onCheckedChange: (Boolean) -> Unit,
-    onNext: () -> Unit,
-    onDelete: () -> Unit
-) {
-    val requester = remember(item.id) { FocusRequester() }
-    LaunchedEffect(requestFocus) {
-        if (requestFocus) {
-            requester.requestFocus()
-            onFocusHandled()
-        }
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Checkbox(checked = item.checked, onCheckedChange = onCheckedChange)
-        BasicTextField(
-            value = item.text,
-            onValueChange = onTextChange,
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            keyboardActions = KeyboardActions(onNext = { if (item.text.isBlank()) onDelete() else onNext() }),
-            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None
-            ),
-            modifier = Modifier.weight(1f).focusRequester(requester).padding(vertical = 12.dp),
-            decorationBox = { innerTextField ->
-                Box(Modifier.fillMaxWidth()) {
-                    if (item.text.isEmpty()) {
-                        Text(
-                            "Новая строка",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    innerTextField()
-                }
-            }
-        )
-        IconButton(onClick = onDelete, modifier = Modifier.size(38.dp)) {
-            Icon(
-                Icons.Default.Delete,
-                contentDescription = "Удалить строку",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsScreen(
     activity: MainActivity,
