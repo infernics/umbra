@@ -103,6 +103,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -1289,7 +1294,28 @@ private fun NoteEditorScreen(
     onDiscard: () -> Unit
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
-    var body by remember(note.id) { mutableStateOf(note.body) }
+    var bodyValue by remember(note.id) {
+        mutableStateOf(
+            TextFieldValue(
+                buildAnnotatedString {
+                    append(note.body)
+                    note.textStyles.forEach { style ->
+                        val start = style.start.coerceIn(0, note.body.length)
+                        val end = style.end.coerceIn(start, note.body.length)
+                        if (end > start) addStyle(
+                            SpanStyle(
+                                fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
+                                fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic else androidx.compose.ui.text.font.FontStyle.Normal
+                            ),
+                            start,
+                            end
+                        )
+                    }
+                }
+            )
+        )
+    }
+    val body = bodyValue.text
     var checklist by remember(note.id) {
         mutableStateOf(
             if (note.kind == NoteKind.LIST) {
@@ -1324,6 +1350,13 @@ private fun NoteEditorScreen(
         return note.copy(
             title = title.trim(),
             body = savedBody,
+            textStyles = if (isList) emptyList() else bodyValue.annotatedString.spanStyles.mapNotNull { range ->
+                val bold = range.item.fontWeight == FontWeight.Bold
+                val italic = range.item.fontStyle == androidx.compose.ui.text.font.FontStyle.Italic
+                if ((bold || italic) && range.end > range.start) {
+                    NoteTextStyle(range.start, range.end, bold, italic)
+                } else null
+            },
             checklist = savedChecklist,
             updatedAt = if (hasBeenEdited) System.currentTimeMillis() else note.updatedAt
         )
@@ -1352,7 +1385,7 @@ private fun NoteEditorScreen(
     }
 
     
-    LaunchedEffect(title, body, checklist, dirty, editRevision) {
+    LaunchedEffect(title, bodyValue, checklist, dirty, editRevision) {
         if (!dirty) return@LaunchedEffect
         val candidate = currentNote()
         if (isNew && candidate.title.isBlank() && candidate.body.isBlank() && candidate.checklist.isEmpty()) {
@@ -1457,22 +1490,94 @@ private fun NoteEditorScreen(
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp)
         ) {
-            OutlinedTextField(
+            BasicTextField(
                 value = title,
                 onValueChange = { title = it; markDirty() },
-                label = { Text(if (isList) "Название списка" else "Заголовок") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+                textStyle = MaterialTheme.typography.headlineSmall.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 16.dp),
+                decorationBox = { inner ->
+                    Box {
+                        if (title.isEmpty()) Text(
+                            if (isList) "Название списка" else "Заголовок",
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        )
+                        inner()
+                    }
+                }
             )
 
             if (!isList) {
-                Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = body,
-                    onValueChange = { body = it; markDirty() },
-                    label = { Text("Текст заметки") },
-                    minLines = 7,
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val selection = bodyValue.selection
+                    val hasSelection = selection.min < selection.max
+                    TextButton(
+                        enabled = hasSelection,
+                        onClick = {
+                            val start = selection.min
+                            val end = selection.max
+                            val current = bodyValue.annotatedString
+                            val spans = current.spanStyles
+                            val updated = buildAnnotatedString {
+                                append(current.text)
+                                spans.forEach { addStyle(it.item, it.start, it.end) }
+                                addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
+                            }
+                            bodyValue = bodyValue.copy(annotatedString = updated)
+                            markDirty()
+                        }
+                    ) { Text("B", fontWeight = FontWeight.Bold) }
+                    TextButton(
+                        enabled = hasSelection,
+                        onClick = {
+                            val start = selection.min
+                            val end = selection.max
+                            val current = bodyValue.annotatedString
+                            val spans = current.spanStyles
+                            val updated = buildAnnotatedString {
+                                append(current.text)
+                                spans.forEach { addStyle(it.item, it.start, it.end) }
+                                addStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic), start, end)
+                            }
+                            bodyValue = bodyValue.copy(annotatedString = updated)
+                            markDirty()
+                        }
+                    ) { Text("I", fontStyle = androidx.compose.ui.text.font.FontStyle.Italic) }
+                    Spacer(Modifier.weight(1f))
+                    Text("Выделите текст для форматирования", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                BasicTextField(
+                    value = bodyValue,
+                    onValueChange = { bodyValue = it; markDirty() },
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        lineHeight = 27.sp
+                    ),
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 240.dp)
+                        .padding(top = 4.dp, bottom = 20.dp),
+                    decorationBox = { inner ->
+                        Box {
+                            if (body.isEmpty()) Text(
+                                "Начните писать…",
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    lineHeight = 27.sp
+                                )
+                            )
+                            inner()
+                        }
+                    }
                 )
             } else {
                 Spacer(Modifier.height(10.dp))
@@ -1518,12 +1623,14 @@ private fun NoteEditorScreen(
             }
 
             Spacer(Modifier.height(18.dp))
-            Text(
-                saveStatus,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 4.dp)
-            )
+            if (saveStatus.startsWith("Не удалось")) {
+                Text(
+                    saveStatus,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
             Spacer(Modifier.height(12.dp))
         }
     }
@@ -1556,7 +1663,7 @@ private fun InlineChecklistRow(
             onValueChange = onTextChange,
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            keyboardActions = KeyboardActions(onNext = { onNext() }),
+            keyboardActions = KeyboardActions(onNext = { if (item.text.isBlank()) onDelete() else onNext() }),
             textStyle = MaterialTheme.typography.bodyLarge.copy(
                 color = MaterialTheme.colorScheme.onSurface,
                 textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None

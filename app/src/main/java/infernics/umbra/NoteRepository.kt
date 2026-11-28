@@ -15,10 +15,18 @@ data class ChecklistItem(
 
 enum class NoteKind { NOTE, LIST }
 
+data class NoteTextStyle(
+    val start: Int,
+    val end: Int,
+    val bold: Boolean = false,
+    val italic: Boolean = false
+)
+
 data class Note(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
     val body: String = "",
+    val textStyles: List<NoteTextStyle> = emptyList(),
     val checklist: List<ChecklistItem> = emptyList(),
     val kind: NoteKind = NoteKind.NOTE,
     val updatedAt: Long = System.currentTimeMillis(),
@@ -90,10 +98,22 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                         else -> if (checklist.isNotEmpty()) NoteKind.LIST else NoteKind.NOTE
                     }
                     val updatedAt = json.optLong("updatedAt", file.lastModified())
+                    val stylesJson = json.optJSONArray("textStyles") ?: JSONArray()
+                    val textStyles = buildList {
+                        for (index in 0 until stylesJson.length()) {
+                            val style = stylesJson.optJSONObject(index) ?: continue
+                            val start = style.optInt("start", -1)
+                            val end = style.optInt("end", -1)
+                            if (start >= 0 && end > start) {
+                                add(NoteTextStyle(start, end, style.optBoolean("bold"), style.optBoolean("italic")))
+                            }
+                        }
+                    }
                     Note(
                         id = expectedId,
                         title = json.optString("title", ""),
                         body = json.optString("body", ""),
+                        textStyles = textStyles,
                         checklist = checklist,
                         kind = kind,
                         updatedAt = updatedAt,
@@ -151,10 +171,17 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                 )
             }
         }
+        val stylesJson = JSONArray().apply {
+            note.textStyles.forEach { style ->
+                put(JSONObject().put("start", style.start).put("end", style.end)
+                    .put("bold", style.bold).put("italic", style.italic))
+            }
+        }
         val json = JSONObject()
             .put("id", note.id)
             .put("title", note.title)
             .put("body", note.body)
+            .put("textStyles", stylesJson)
             .put("checklist", checklistJson)
             .put("kind", note.kind.name)
             .put("updatedAt", note.updatedAt)
