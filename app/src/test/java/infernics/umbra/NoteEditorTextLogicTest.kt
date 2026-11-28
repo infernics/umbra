@@ -3,6 +3,10 @@ package infernics.umbra
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.sp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,10 +15,12 @@ import org.junit.Test
 class NoteEditorTextLogicTest {
     @Test
     fun checkboxMarkerReservesSpaceAfterVisualCheckbox() {
-        assertEquals(3, NOTE_CHECKBOX_MARKER_LENGTH)
+        assertEquals(4, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_DONE.length)
         assertTrue(NOTE_CHECKBOX_EMPTY.endsWith("\u2002"))
+        assertFalse(NOTE_CHECKBOX_EMPTY.startsWith("☐"))
+        assertFalse(NOTE_CHECKBOX_DONE.startsWith("☑"))
     }
 
     @Test
@@ -87,15 +93,6 @@ class NoteEditorTextLogicTest {
     }
 
     @Test
-    fun staleTextLayoutIsNotUsedForNewChecklistLines() {
-        val layoutText = AnnotatedString(NOTE_CHECKBOX_EMPTY + "Первый")
-        val editorText = AnnotatedString(NOTE_CHECKBOX_EMPTY + "Первый\n" + NOTE_CHECKBOX_EMPTY)
-
-        assertFalse(isEditorLayoutCurrent(layoutText, editorText))
-        assertTrue(isEditorLayoutCurrent(editorText, editorText))
-    }
-
-    @Test
     fun pressingEnterTwiceCreatesThreeChecklistRowsWithoutDuplicateMarkers() {
         val firstRow = NOTE_CHECKBOX_EMPTY + "Первый"
         val afterFirstEnter = firstRow + "\n"
@@ -113,6 +110,85 @@ class NoteEditorTextLogicTest {
         val blocks = editorBlocksFromValue(withThirdRow, emptyList())
         assertEquals(3, blocks.size)
         assertTrue(blocks.all { it.type == DocumentBlockType.CHECKLIST })
+    }
+
+    @Test
+    fun backspaceInsideEmptyChecklistMarkerRemovesWholeMarkerAtomically() {
+        val previous = NOTE_CHECKBOX_EMPTY
+        val incomingText = NOTE_CHECKBOX_EMPTY.dropLast(1)
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange(incomingText.length)
+        )
+
+        val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
+
+        assertEquals("", normalized.text)
+        assertEquals(0, normalized.selection.end)
+        val blocks = editorBlocksFromValue(normalized.annotatedString, emptyList())
+        assertEquals(DocumentBlockType.PARAGRAPH, blocks.single().type)
+        assertEquals("", blocks.single().text)
+    }
+
+    @Test
+    fun backspaceAtStartOfChecklistTextKeepsMarkerAndOnlyDeletesText() {
+        val previous = NOTE_CHECKBOX_EMPTY + "A"
+        val incoming = TextFieldValue(
+            AnnotatedString(NOTE_CHECKBOX_EMPTY),
+            selection = TextRange(NOTE_CHECKBOX_MARKER_LENGTH)
+        )
+
+        val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
+
+        assertEquals(NOTE_CHECKBOX_EMPTY, normalized.text)
+        assertEquals(1, checklistMarkerLineStarts(normalized.text).size)
+    }
+
+    @Test
+    fun imeSameTextUpdateRestoresInvisibleMarkersAndParagraphSpacing() {
+        val blocks = listOf(
+            DocumentBlock(type = DocumentBlockType.PARAGRAPH, text = "Обычная строка"),
+            DocumentBlock(
+                type = DocumentBlockType.CHECKLIST,
+                text = "Задача",
+                textStyles = listOf(NoteTextStyle(0, 6, bold = true))
+            )
+        )
+        val canonical = buildEditorBody(blocks, Color.Blue, Color.Gray)
+        // Simulate an IME update that returns identical characters but strips annotations.
+        val incoming = TextFieldValue(AnnotatedString(canonical.text), selection = TextRange(canonical.length))
+
+        val restored = restoreEditorTextFieldValue(blocks, incoming, Color.Blue, Color.Gray)
+
+        assertEquals(canonical.text, restored.text)
+        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.lineHeight == 20.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.lineHeight == 25.sp })
+        val markerStart = "Обычная строка\n".length
+        assertTrue(restored.annotatedString.spanStyles.any {
+            it.start == markerStart && it.end == markerStart + NOTE_CHECKBOX_MARKER_LENGTH && it.item.color.alpha == 0f
+        })
+        assertTrue(restored.annotatedString.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
+    }
+
+    @Test
+    fun checklistOverlayParserKeepsCheckedStateForEachLine() {
+        val text = NOTE_CHECKBOX_EMPTY + "One\n" + NOTE_CHECKBOX_DONE + "Two"
+        assertEquals(listOf(0 to false, (NOTE_CHECKBOX_EMPTY.length + 1) to true), checklistMarkerLineStarts(text))
+    }
+
+    @Test
+    fun backspaceOnEmptyChecklistRowRemovesWholeRowAndPlacesCaretAtPreviousLineEnd() {
+        val previous = "Before\n" + NOTE_CHECKBOX_EMPTY
+        val incomingText = "Before\n" + NOTE_CHECKBOX_EMPTY.dropLast(1)
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange(incomingText.length)
+        )
+
+        val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
+
+        assertEquals("Before", normalized.text)
+        assertEquals("Before".length, normalized.selection.end)
     }
 
 }

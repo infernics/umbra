@@ -1382,12 +1382,14 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-// The em-space plus en-space reserves the 36dp checkbox column and a small
-// visual gap before the first typed character. The marker itself is rendered
-// as the custom Compose checkbox overlay, not as a text glyph.
-internal const val NOTE_CHECKBOX_EMPTY = "☐\u2003\u2002"
-internal const val NOTE_CHECKBOX_DONE = "☑\u2003\u2002"
-internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
+// The marker uses an invisible Unicode sentinel plus two em spaces and one
+// en space. The custom rounded checkbox is drawn above the text field; keeping
+// the sentinel glyph invisible means an IME style refresh can never expose a
+// fallback-font square underneath the real checkbox. The spaces reserve the
+// checkbox hit area and a small gap before the first typed character.
+internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003\u2002"
+internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003\u2002"
+internal const val NOTE_CHECKBOX_MARKER_LENGTH = 4
 
 private data class EditorTypingFormat(
     val bold: Boolean = false,
@@ -1405,6 +1407,18 @@ private data class EditorTextChange(
 private fun editorLineStartAt(text: String, offset: Int): Int {
     if (offset <= 0 || text.isEmpty()) return 0
     return text.lastIndexOf('\n', (offset - 1).coerceAtMost(text.length - 1)) + 1
+}
+
+internal fun checklistMarkerLineStarts(text: String): List<Pair<Int, Boolean>> = buildList {
+    var lineStart = 0
+    while (lineStart <= text.length) {
+        val checked = text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+        val unchecked = text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart)
+        if (checked || unchecked) add(lineStart to checked)
+        val newline = text.indexOf('\n', lineStart)
+        if (newline < 0) break
+        lineStart = newline + 1
+    }
 }
 
 private fun findEditorTextChange(oldText: String, newText: String): EditorTextChange {
@@ -1499,7 +1513,7 @@ private fun stylesFromAnnotatedString(
     return result
 }
 
-private fun buildEditorBody(
+internal fun buildEditorBody(
     blocks: List<DocumentBlock>,
     markerColor: Color,
     checkedTextColor: Color
@@ -1610,12 +1624,6 @@ private fun applyTypingFormat(
 internal fun mapEditorCaretOffsetAfterChecklistPrefixes(offset: Int, insertedPositions: List<Int>): Int =
     offset + insertedPositions.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
 
-// TextLayoutResult is delivered asynchronously by Compose. During rapid Enter
-// presses it may still describe the previous text value; never use its cursor
-// offsets to place checkbox overlays until it matches the editor's current text.
-internal fun isEditorLayoutCurrent(layoutText: AnnotatedString, editorText: AnnotatedString): Boolean =
-    layoutText == editorText
-
 internal fun addChecklistPrefixesToNewLines(
     source: AnnotatedString,
     insertionStart: Int,
@@ -1631,8 +1639,9 @@ internal fun addChecklistPrefixesToNewLines(
         for (index in safeStart until safeEnd) {
             if (source.text[index] != '\n') continue
             val newLineStart = index + 1
-            val firstCharacter = source.text.getOrNull(newLineStart)
-            if (firstCharacter != '☐' && firstCharacter != '☑') add(newLineStart)
+            val alreadyHasMarker = source.text.startsWith(NOTE_CHECKBOX_EMPTY, newLineStart) ||
+                source.text.startsWith(NOTE_CHECKBOX_DONE, newLineStart)
+            if (!alreadyHasMarker) add(newLineStart)
         }
     }.distinct()
     if (insertAfter.isEmpty()) return source to emptyList()
@@ -1696,6 +1705,94 @@ private fun replaceAnnotatedRange(
     return builder.toAnnotatedString()
 }
 
+// A checkbox marker is an atomic editor token. If Backspace/Delete removes
+// only part of its invisible sentinel/spacing characters, remove the remainder
+// as well so no fragment can become a visible square or a malformed indent.
+internal fun normalizeChecklistMarkerDeletion(
+    previousText: String,
+    incoming: TextFieldValue
+): TextFieldValue {
+    if (incoming.text.length >= previousText.length) return incoming
+
+    val change = findEditorTextChange(previousText, incoming.text)
+    if (change.oldEnd <= change.start) return incoming
+
+    val oldLineStart = editorLineStartAt(previousText, change.start)
+    val marker = when {
+        previousText.startsWith(NOTE_CHECKBOX_EMPTY, oldLineStart) -> NOTE_CHECKBOX_EMPTY
+        previousText.startsWith(NOTE_CHECKBOX_DONE, oldLineStart) -> NOTE_CHECKBOX_DONE
+        else -> return incoming
+    }
+    val markerEnd = oldLineStart + marker.length
+    // A normal Backspace in the task text must not remove the marker. Only
+    // normalize when the actual deleted range intersects the marker token.
+    if (change.start >= markerEnd || change.oldEnd <= oldLineStart) return incoming
+    val overlapStart = maxOf(change.start, oldLineStart)
+    val overlapEnd = minOf(change.oldEnd, markerEnd)
+    if (overlapEnd <= overlapStart) return incoming
+    val removedFromMarker = overlapEnd - overlapStart
+    val remainingMarkerCharacters = marker.length - removedFromMarker
+    if (remainingMarkerCharacters <= 0) return incoming
+
+    val newLineStart = editorLineStartAt(
+        incoming.text,
+        change.start.coerceIn(0, incoming.text.length)
+    )
+    var removeStart = newLineStart
+    var removeEnd = (newLineStart + remainingMarkerCharacters).coerceAtMost(incoming.text.length)
+    if (removeEnd <= newLineStart) return incoming
+
+    // If the checklist row had no text, Backspace removes the whole row and
+    // joins the cursor to the previous row instead of leaving an empty line.
+    val oldLineEnd = previousText.indexOf('\n', markerEnd).let { if (it < 0) previousText.length else it }
+    val wasEmptyChecklistRow = oldLineEnd == markerEnd
+    if (wasEmptyChecklistRow) {
+        if (newLineStart > 0 && incoming.text.getOrNull(newLineStart - 1) == '\n') {
+            removeStart = newLineStart - 1
+        } else if (removeEnd < incoming.text.length && incoming.text[removeEnd] == '\n') {
+            removeEnd += 1
+        }
+    }
+    val removedRangeLength = removeEnd - removeStart
+    val normalized = replaceAnnotatedRange(
+        incoming.annotatedString,
+        removeStart,
+        removeEnd,
+        ""
+    )
+    fun remap(offset: Int): Int = when {
+        offset <= removeStart -> offset.coerceIn(0, normalized.length)
+        offset < removeEnd -> removeStart.coerceIn(0, normalized.length)
+        else -> (offset - removedRangeLength).coerceIn(0, normalized.length)
+    }
+    return TextFieldValue(
+        normalized,
+        selection = TextRange(remap(incoming.selection.start), remap(incoming.selection.end)),
+        composition = null
+    )
+}
+
+// The IME can emit a selection/composition-only update with the same plain
+// text but without the editor's custom span/paragraph annotations. Always
+// rebuild from canonical blocks rather than accepting that stripped value.
+internal fun restoreEditorTextFieldValue(
+    blocks: List<DocumentBlock>,
+    incoming: TextFieldValue,
+    markerColor: Color,
+    checkedTextColor: Color
+): TextFieldValue {
+    val rendered = buildEditorBody(blocks, markerColor, checkedTextColor)
+    fun clamp(offset: Int) = offset.coerceIn(0, rendered.length)
+    val composition = incoming.composition?.let {
+        TextRange(clamp(it.start), clamp(it.end))
+    }
+    return TextFieldValue(
+        rendered,
+        selection = TextRange(clamp(incoming.selection.start), clamp(incoming.selection.end)),
+        composition = composition
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NoteEditorScreen(
@@ -1732,7 +1829,7 @@ private fun NoteEditorScreen(
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var editRevision by remember(note.id) { mutableStateOf(0) }
     var editedAt by remember(note.id) { mutableStateOf(note.updatedAt) }
-    var bodyTextLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var bodyTextLayout by remember(note.id) { mutableStateOf<TextLayoutResult?>(null) }
     val bodyFocusRequester = remember(note.id) { FocusRequester() }
     val bodyAreaInteractionSource = remember(note.id) { MutableInteractionSource() }
 
@@ -1755,7 +1852,6 @@ private fun NoteEditorScreen(
         val parsed = editorBlocksFromValue(value.annotatedString, blocks)
         blocks = parsed
         val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
-        bodyTextLayout = null
         bodyValue = TextFieldValue(rendered, selection = value.selection)
         val lineStart = editorLineStartAt(value.text, value.selection.end)
         checklistMode = value.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
@@ -1827,7 +1923,6 @@ private fun NoteEditorScreen(
         val parsed = editorBlocksFromValue(updated, blocks)
         blocks = parsed
         val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
-        bodyTextLayout = null
         bodyValue = TextFieldValue(rendered, selection = selection)
         typingFormat = when (formatName) {
             "bold" -> typingFormat.copy(bold = !currentlyEnabled)
@@ -2041,13 +2136,20 @@ private fun NoteEditorScreen(
             ) {
                 BasicTextField(
                     value = bodyValue,
-                    onValueChange = { next ->
+                    onValueChange = { rawNext ->
+                        val next = normalizeChecklistMarkerDeletion(bodyValue.text, rawNext)
                         if (next.text == bodyValue.text) {
-                            bodyValue = next
-                            val cursor = next.selection.end
-                            val lineStart = editorLineStartAt(next.text, cursor)
-                            checklistMode = next.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-                                next.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                            // IME dismissal can send the same characters with styles stripped.
+                            // Rebuild paragraph/marker styles from the canonical block model.
+                            val parsedBlocks = editorBlocksFromValue(bodyValue.annotatedString, blocks)
+                            blocks = parsedBlocks
+                            bodyValue = restoreEditorTextFieldValue(
+                                parsedBlocks, next, checkboxMarkerColor, checkedTextColor
+                            )
+                            val cursor = next.selection.end.coerceIn(0, bodyValue.text.length)
+                            val lineStart = editorLineStartAt(bodyValue.text, cursor)
+                            checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
+                                bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
                         } else {
                             val change = findEditorTextChange(bodyValue.text, next.text)
                             val formatted = applyTypingFormat(next.annotatedString, change.start, change.newEnd, typingFormat)
@@ -2061,10 +2163,10 @@ private fun NoteEditorScreen(
                                 mapOffset(next.selection.end).coerceIn(0, withChecklistPrefixes.length)
                             )
                             val insertedLineBreak = next.text.count { it == '\n' } > bodyValue.text.count { it == '\n' }
-                            val mappedComposition = if (insertedLineBreak || insertedPositions.isNotEmpty()) {
-                                // The text was structurally rewritten (a checklist marker was inserted
-                                // or Enter split a paragraph). Drop the old IME composing range so it
-                                // cannot point into the marker or beyond the rewritten paragraph.
+                            val markerWasNormalized = next.text != rawNext.text
+                            val mappedComposition = if (insertedLineBreak || insertedPositions.isNotEmpty() || markerWasNormalized) {
+                                // Structural edits must not retain a composing range into a marker
+                                // token that has just been inserted or atomically removed.
                                 null
                             } else {
                                 next.composition?.let { composition ->
@@ -2077,7 +2179,6 @@ private fun NoteEditorScreen(
                             val parsedBlocks = editorBlocksFromValue(withChecklistPrefixes, blocks)
                             blocks = parsedBlocks
                             val renderedBody = buildEditorBody(parsedBlocks, checkboxMarkerColor, checkedTextColor)
-                            bodyTextLayout = null
                             bodyValue = TextFieldValue(renderedBody, selection = mappedSelection, composition = mappedComposition)
                             val lineStart = editorLineStartAt(renderedBody.text, mappedSelection.end)
                             checklistMode = renderedBody.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
@@ -2089,6 +2190,18 @@ private fun NoteEditorScreen(
                         .focusRequester(bodyFocusRequester)
                         .onFocusChanged { state ->
                             if (state.isFocused && bodyValue.text.isEmpty()) checklistMode = false
+                            if (!state.isFocused) {
+                                // Hiding the IME or moving focus can cause a final value
+                                // callback that omits custom paragraph and marker styles.
+                                val parsedBlocks = editorBlocksFromValue(bodyValue.annotatedString, blocks)
+                                blocks = parsedBlocks
+                                bodyValue = restoreEditorTextFieldValue(
+                                    parsedBlocks,
+                                    bodyValue.copy(composition = null),
+                                    checkboxMarkerColor,
+                                    checkedTextColor
+                                )
+                            }
                         },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface,
@@ -2104,35 +2217,29 @@ private fun NoteEditorScreen(
                 // Render the same rounded 19dp checkbox used by the previous editor version.
                 // The marker text reserves its column but is transparent, allowing full text selection.
                 val checklistLineStarts = remember(bodyValue.text) {
-                    buildList {
-                        var lineStart = 0
-                        while (lineStart <= bodyValue.text.length) {
-                            val checked = bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-                            val unchecked = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart)
-                            if (checked || unchecked) add(lineStart to checked)
-                            val newline = bodyValue.text.indexOf('\n', lineStart)
-                            if (newline < 0) break
-                            lineStart = newline + 1
-                        }
-                    }
+                    checklistMarkerLineStarts(bodyValue.text)
                 }
                 val layout = bodyTextLayout
                 val density = androidx.compose.ui.platform.LocalDensity.current
-                // Text layout can lag one frame behind TextFieldValue. If we query
-                // getCursorRect() for a newly-added second/third checklist line using
-                // the previous layout, Compose may throw for an out-of-range offset.
-                // Wait for onTextLayout to publish the matching layout instead.
-                if (layout != null && isEditorLayoutCurrent(layout.layoutInput.text, bodyValue.annotatedString)) {
-                    checklistLineStarts.forEach { (lineStart, checked) ->
-                        // A final defensive range check keeps stale or malformed offsets
-                        // from reaching TextLayoutResult even if the layout implementation changes.
-                        if (lineStart in 0..layout.layoutInput.text.length) {
-                            val cursorRect = layout.getCursorRect(lineStart)
+                // Keep drawing existing checkboxes from the last completed layout while
+                // Compose measures the new text. Clearing/hiding all overlays on each key
+                // press caused visible checkbox flicker. New rows appear as soon as the
+                // corresponding onTextLayout callback arrives. Geometry is read only from
+                // offsets belonging to that retained layout; current checked state and
+                // click targets are resolved against the newest block list by row order.
+                if (layout != null) {
+                    val layoutMarkers = checklistMarkerLineStarts(layout.layoutInput.text.text)
+                    val visibleCount = minOf(layoutMarkers.size, checklistLineStarts.size)
+                    for (markerIndex in 0 until visibleCount) {
+                        val layoutLineStart = layoutMarkers[markerIndex].first
+                        val currentMarker = checklistLineStarts[markerIndex]
+                        if (layoutLineStart in 0 until layout.layoutInput.text.length) {
+                            val cursorRect = layout.getCursorRect(layoutLineStart)
                             val offsetX = with(density) { cursorRect.left.toDp() }
                             val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
                             CompactChecklistCheckbox(
-                                checked = checked,
-                                onCheckedChange = { toggleCheckboxAtLine(lineStart) },
+                                checked = currentMarker.second,
+                                onCheckedChange = { toggleCheckboxAtLine(currentMarker.first) },
                                 modifier = Modifier.offset(x = offsetX, y = offsetY)
                             )
                         }
