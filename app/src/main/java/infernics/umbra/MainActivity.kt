@@ -1348,13 +1348,14 @@ private fun russianCharacterCount(count: Int): String {
 @Composable
 private fun CompactChecklistCheckbox(
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val shape = RoundedCornerShape(5.dp)
     val accent = MaterialTheme.colorScheme.primary
     val outline = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(36.dp)
             .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange),
         contentAlignment = Alignment.Center
@@ -1380,8 +1381,8 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-private const val NOTE_CHECKBOX_EMPTY = "☐ "
-private const val NOTE_CHECKBOX_DONE = "☑ "
+private const val NOTE_CHECKBOX_EMPTY = "☐\u2003"
+private const val NOTE_CHECKBOX_DONE = "☑\u2003"
 private const val NOTE_CHECKBOX_MARKER_LENGTH = 2
 
 private data class EditorTypingFormat(
@@ -1504,7 +1505,7 @@ private fun buildEditorBody(
         if (block.type == DocumentBlockType.CHECKLIST) {
             val markerStart = length
             append(if (block.checked) NOTE_CHECKBOX_DONE else NOTE_CHECKBOX_EMPTY)
-            addStyle(SpanStyle(fontSize = 15.sp, color = markerColor), markerStart, length)
+            addStyle(SpanStyle(fontSize = 18.sp, color = markerColor.copy(alpha = 0f)), markerStart, length)
         }
         val textStart = length
         append(block.text)
@@ -1535,7 +1536,7 @@ private fun buildEditorBody(
         if (index < blocks.lastIndex) append('\n')
         if (length > paragraphStart) {
             addStyle(
-                ParagraphStyle(lineHeight = if (block.type == DocumentBlockType.CHECKLIST) 25.sp else 22.sp),
+                ParagraphStyle(lineHeight = if (block.type == DocumentBlockType.CHECKLIST) 25.sp else 20.sp),
                 paragraphStart,
                 length
             )
@@ -2045,38 +2046,47 @@ private fun NoteEditorScreen(
                         .focusRequester(bodyFocusRequester)
                         .onFocusChanged { state ->
                             if (state.isFocused && bodyValue.text.isEmpty()) checklistMode = false
-                        }
-                        .pointerInput(bodyValue.text, bodyTextLayout) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    event.changes.forEach { change ->
-                                        if (change.pressed && !change.previousPressed) {
-                                            val layout = bodyTextLayout ?: return@forEach
-                                            val offset = layout.getOffsetForPosition(change.position)
-                                                .coerceIn(0, bodyValue.text.length)
-                                            val lineStart = editorLineStartAt(bodyValue.text, offset)
-                                            val hasMarker = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-                                                bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-                                            if (hasMarker && offset <= lineStart + 1) {
-                                                change.consume()
-                                                toggleCheckboxAtLine(lineStart)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface,
                         fontSize = 18.sp,
-                        lineHeight = 22.sp
+                        lineHeight = 20.sp
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     onTextLayout = { bodyTextLayout = it },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
                     decorationBox = { inner -> inner() }
                 )
+
+                // Render the same rounded 19dp checkbox used by the previous editor version.
+                // The marker text reserves its column but is transparent, allowing full text selection.
+                val checklistLineStarts = remember(bodyValue.text) {
+                    buildList {
+                        var lineStart = 0
+                        while (lineStart <= bodyValue.text.length) {
+                            val checked = bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                            val unchecked = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart)
+                            if (checked || unchecked) add(lineStart to checked)
+                            val newline = bodyValue.text.indexOf('\n', lineStart)
+                            if (newline < 0) break
+                            lineStart = newline + 1
+                        }
+                    }
+                }
+                val layout = bodyTextLayout
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                if (layout != null) {
+                    checklistLineStarts.forEach { (lineStart, checked) ->
+                        val cursorRect = layout.getCursorRect(lineStart)
+                        val offsetX = with(density) { cursorRect.left.toDp() }
+                        val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
+                        CompactChecklistCheckbox(
+                            checked = checked,
+                            onCheckedChange = { toggleCheckboxAtLine(lineStart) },
+                            modifier = Modifier.offset(x = offsetX, y = offsetY)
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
