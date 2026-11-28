@@ -1610,6 +1610,12 @@ private fun applyTypingFormat(
 internal fun mapEditorCaretOffsetAfterChecklistPrefixes(offset: Int, insertedPositions: List<Int>): Int =
     offset + insertedPositions.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
 
+// TextLayoutResult is delivered asynchronously by Compose. During rapid Enter
+// presses it may still describe the previous text value; never use its cursor
+// offsets to place checkbox overlays until it matches the editor's current text.
+internal fun isEditorLayoutCurrent(layoutText: AnnotatedString, editorText: AnnotatedString): Boolean =
+    layoutText == editorText
+
 internal fun addChecklistPrefixesToNewLines(
     source: AnnotatedString,
     insertionStart: Int,
@@ -1749,6 +1755,7 @@ private fun NoteEditorScreen(
         val parsed = editorBlocksFromValue(value.annotatedString, blocks)
         blocks = parsed
         val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
+        bodyTextLayout = null
         bodyValue = TextFieldValue(rendered, selection = value.selection)
         val lineStart = editorLineStartAt(value.text, value.selection.end)
         checklistMode = value.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
@@ -1820,6 +1827,7 @@ private fun NoteEditorScreen(
         val parsed = editorBlocksFromValue(updated, blocks)
         blocks = parsed
         val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
+        bodyTextLayout = null
         bodyValue = TextFieldValue(rendered, selection = selection)
         typingFormat = when (formatName) {
             "bold" -> typingFormat.copy(bold = !currentlyEnabled)
@@ -2069,6 +2077,7 @@ private fun NoteEditorScreen(
                             val parsedBlocks = editorBlocksFromValue(withChecklistPrefixes, blocks)
                             blocks = parsedBlocks
                             val renderedBody = buildEditorBody(parsedBlocks, checkboxMarkerColor, checkedTextColor)
+                            bodyTextLayout = null
                             bodyValue = TextFieldValue(renderedBody, selection = mappedSelection, composition = mappedComposition)
                             val lineStart = editorLineStartAt(renderedBody.text, mappedSelection.end)
                             checklistMode = renderedBody.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
@@ -2109,16 +2118,24 @@ private fun NoteEditorScreen(
                 }
                 val layout = bodyTextLayout
                 val density = androidx.compose.ui.platform.LocalDensity.current
-                if (layout != null) {
+                // Text layout can lag one frame behind TextFieldValue. If we query
+                // getCursorRect() for a newly-added second/third checklist line using
+                // the previous layout, Compose may throw for an out-of-range offset.
+                // Wait for onTextLayout to publish the matching layout instead.
+                if (layout != null && isEditorLayoutCurrent(layout.layoutInput.text, bodyValue.annotatedString)) {
                     checklistLineStarts.forEach { (lineStart, checked) ->
-                        val cursorRect = layout.getCursorRect(lineStart)
-                        val offsetX = with(density) { cursorRect.left.toDp() }
-                        val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
-                        CompactChecklistCheckbox(
-                            checked = checked,
-                            onCheckedChange = { toggleCheckboxAtLine(lineStart) },
-                            modifier = Modifier.offset(x = offsetX, y = offsetY)
-                        )
+                        // A final defensive range check keeps stale or malformed offsets
+                        // from reaching TextLayoutResult even if the layout implementation changes.
+                        if (lineStart in 0..layout.layoutInput.text.length) {
+                            val cursorRect = layout.getCursorRect(lineStart)
+                            val offsetX = with(density) { cursorRect.left.toDp() }
+                            val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
+                            CompactChecklistCheckbox(
+                                checked = checked,
+                                onCheckedChange = { toggleCheckboxAtLine(lineStart) },
+                                modifier = Modifier.offset(x = offsetX, y = offsetY)
+                            )
+                        }
                     }
                 }
             }

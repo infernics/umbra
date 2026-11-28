@@ -11,8 +11,8 @@ android {
         applicationId = "infernics.umbra"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
-        versionName = "1.4.23"
+        versionCode = 32
+        versionName = "1.4.24"
     }
 
 

@@ -85,4 +85,34 @@ class NoteEditorTextLogicTest {
             assertTrue(range.end > range.start)
         }
     }
+
+    @Test
+    fun staleTextLayoutIsNotUsedForNewChecklistLines() {
+        val layoutText = AnnotatedString(NOTE_CHECKBOX_EMPTY + "Первый")
+        val editorText = AnnotatedString(NOTE_CHECKBOX_EMPTY + "Первый\n" + NOTE_CHECKBOX_EMPTY)
+
+        assertFalse(isEditorLayoutCurrent(layoutText, editorText))
+        assertTrue(isEditorLayoutCurrent(editorText, editorText))
+    }
+
+    @Test
+    fun pressingEnterTwiceCreatesThreeChecklistRowsWithoutDuplicateMarkers() {
+        val firstRow = NOTE_CHECKBOX_EMPTY + "Первый"
+        val afterFirstEnter = firstRow + "\n"
+        val (withSecondRow, firstPositions) = addChecklistPrefixesToNewLines(
+            AnnotatedString(afterFirstEnter), firstRow.length, afterFirstEnter.length
+        )
+        val afterSecondEnter = withSecondRow.text + "\n"
+        val (withThirdRow, secondPositions) = addChecklistPrefixesToNewLines(
+            AnnotatedString(afterSecondEnter), withSecondRow.text.length, afterSecondEnter.length
+        )
+
+        assertEquals(firstRow + "\n" + NOTE_CHECKBOX_EMPTY + "\n" + NOTE_CHECKBOX_EMPTY, withThirdRow.text)
+        assertEquals(1, firstPositions.size)
+        assertEquals(1, secondPositions.size)
+        val blocks = editorBlocksFromValue(withThirdRow, emptyList())
+        assertEquals(3, blocks.size)
+        assertTrue(blocks.all { it.type == DocumentBlockType.CHECKLIST })
+    }
+
 }
