@@ -27,6 +27,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -1381,9 +1382,12 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-private const val NOTE_CHECKBOX_EMPTY = "☐\u2003"
-private const val NOTE_CHECKBOX_DONE = "☑\u2003"
-private const val NOTE_CHECKBOX_MARKER_LENGTH = 2
+// The em-space plus en-space reserves the 36dp checkbox column and a small
+// visual gap before the first typed character. The marker itself is rendered
+// as the custom Compose checkbox overlay, not as a text glyph.
+internal const val NOTE_CHECKBOX_EMPTY = "☐\u2003\u2002"
+internal const val NOTE_CHECKBOX_DONE = "☑\u2003\u2002"
+internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
 
 private data class EditorTypingFormat(
     val bold: Boolean = false,
@@ -1544,7 +1548,7 @@ private fun buildEditorBody(
     }
 }
 
-private fun editorBlocksFromValue(
+internal fun editorBlocksFromValue(
     value: AnnotatedString,
     previousBlocks: List<DocumentBlock>
 ): List<DocumentBlock> {
@@ -1603,39 +1607,56 @@ private fun applyTypingFormat(
     }
 }
 
-private fun addChecklistPrefixesToNewLines(
+internal fun mapEditorCaretOffsetAfterChecklistPrefixes(offset: Int, insertedPositions: List<Int>): Int =
+    offset + insertedPositions.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+
+internal fun addChecklistPrefixesToNewLines(
     source: AnnotatedString,
     insertionStart: Int,
     insertionEnd: Int
 ): Pair<AnnotatedString, List<Int>> {
-    val insertAfter = mutableListOf<Int>()
-    for (index in insertionStart.coerceAtLeast(0) until insertionEnd.coerceAtMost(source.text.length)) {
-        if (source.text[index] == '\n') {
-            val nextChar = source.text.getOrNull(index + 1)
-            if (nextChar != '☐' && nextChar != '☑') insertAfter += index + 1
+    val safeStart = insertionStart.coerceIn(0, source.text.length)
+    val safeEnd = insertionEnd.coerceIn(safeStart, source.text.length)
+    if (safeEnd <= safeStart) return source to emptyList()
+
+    // Only prefix genuinely new lines created by this edit. Existing checklist
+    // lines already have a marker and must never receive a duplicate one.
+    val insertAfter = buildList {
+        for (index in safeStart until safeEnd) {
+            if (source.text[index] != '\n') continue
+            val newLineStart = index + 1
+            val firstCharacter = source.text.getOrNull(newLineStart)
+            if (firstCharacter != '☐' && firstCharacter != '☑') add(newLineStart)
         }
-    }
+    }.distinct()
     if (insertAfter.isEmpty()) return source to emptyList()
 
-    val finalText = StringBuilder()
-    source.text.forEachIndexed { index, char ->
-        finalText.append(char)
-        if (index + 1 in insertAfter) finalText.append(NOTE_CHECKBOX_EMPTY)
+    val finalText = buildString(source.text.length + insertAfter.size * NOTE_CHECKBOX_MARKER_LENGTH) {
+        source.text.forEachIndexed { index, char ->
+            append(char)
+            if (index + 1 in insertAfter) append(NOTE_CHECKBOX_EMPTY)
+        }
     }
-    fun mapOffset(offset: Int): Int = offset + insertAfter.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+
+    // A caret at the start of the new line must land after its inserted marker.
+    fun mapCaretOffset(offset: Int): Int =
+        offset + insertAfter.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+
+    // A style range ending exactly at the insertion point must remain before the marker.
+    fun mapRangeStart(offset: Int): Int = mapCaretOffset(offset)
+    fun mapRangeEnd(offset: Int): Int =
+        offset + insertAfter.count { it < offset } * NOTE_CHECKBOX_MARKER_LENGTH
 
     val builder = AnnotatedString.Builder()
-    builder.append(finalText.toString())
+    builder.append(finalText)
     source.spanStyles.forEach { range ->
-        val start = mapOffset(range.start).coerceIn(0, finalText.length)
-        val end = mapOffset(range.end).coerceIn(start, finalText.length)
-        if (end > start) builder.addStyle(range.item, start, end)
+        val mappedStart = mapRangeStart(range.start).coerceIn(0, finalText.length)
+        val mappedEnd = mapRangeEnd(range.end).coerceIn(mappedStart, finalText.length)
+        if (mappedEnd > mappedStart) builder.addStyle(range.item, mappedStart, mappedEnd)
     }
-    source.paragraphStyles.forEach { range ->
-        val start = mapOffset(range.start).coerceIn(0, finalText.length)
-        val end = mapOffset(range.end).coerceIn(start, finalText.length)
-        if (end > start) builder.addStyle(range.item, start, end)
-    }
+    // Paragraph styles are rebuilt from DocumentBlock data by buildEditorBody.
+    // Copying IME-provided paragraph ranges across inserted markers can leave
+    // ranges partially overlapping a paragraph boundary and crash text layout.
     return builder.toAnnotatedString() to insertAfter
 }
 
@@ -1707,6 +1728,7 @@ private fun NoteEditorScreen(
     var editedAt by remember(note.id) { mutableStateOf(note.updatedAt) }
     var bodyTextLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val bodyFocusRequester = remember(note.id) { FocusRequester() }
+    val bodyAreaInteractionSource = remember(note.id) { MutableInteractionSource() }
 
     LaunchedEffect(note.id, checkboxMarkerColor, checkedTextColor) {
         val parsed = editorBlocksFromValue(bodyValue.annotatedString, blocks)
@@ -1997,7 +2019,10 @@ private fun NoteEditorScreen(
 
             Box(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp)
-                    .clickable {
+                    .clickable(
+                        interactionSource = bodyAreaInteractionSource,
+                        indication = null
+                    ) {
                         bodyFocusRequester.requestFocus()
                         val end = bodyValue.text.length
                         bodyValue = bodyValue.copy(selection = TextRange(end))
@@ -2021,16 +2046,25 @@ private fun NoteEditorScreen(
                             val (withChecklistPrefixes, insertedPositions) =
                                 if (checklistMode) addChecklistPrefixesToNewLines(formatted, change.start, change.newEnd)
                                 else formatted to emptyList()
-                            fun mapOffset(offset: Int): Int = offset + insertedPositions.count { it <= offset } * NOTE_CHECKBOX_MARKER_LENGTH
+                            fun mapOffset(offset: Int): Int =
+                                mapEditorCaretOffsetAfterChecklistPrefixes(offset, insertedPositions)
                             val mappedSelection = TextRange(
                                 mapOffset(next.selection.start).coerceIn(0, withChecklistPrefixes.length),
                                 mapOffset(next.selection.end).coerceIn(0, withChecklistPrefixes.length)
                             )
-                            val mappedComposition = next.composition?.let { composition ->
-                                TextRange(
-                                    mapOffset(composition.start).coerceIn(0, withChecklistPrefixes.length),
-                                    mapOffset(composition.end).coerceIn(0, withChecklistPrefixes.length)
-                                )
+                            val insertedLineBreak = next.text.count { it == '\n' } > bodyValue.text.count { it == '\n' }
+                            val mappedComposition = if (insertedLineBreak || insertedPositions.isNotEmpty()) {
+                                // The text was structurally rewritten (a checklist marker was inserted
+                                // or Enter split a paragraph). Drop the old IME composing range so it
+                                // cannot point into the marker or beyond the rewritten paragraph.
+                                null
+                            } else {
+                                next.composition?.let { composition ->
+                                    TextRange(
+                                        mapOffset(composition.start).coerceIn(0, withChecklistPrefixes.length),
+                                        mapOffset(composition.end).coerceIn(0, withChecklistPrefixes.length)
+                                    )
+                                }
                             }
                             val parsedBlocks = editorBlocksFromValue(withChecklistPrefixes, blocks)
                             blocks = parsedBlocks
