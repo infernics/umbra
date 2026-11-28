@@ -24,6 +24,7 @@ import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -174,7 +175,9 @@ private fun UmbraApp(activity: MainActivity) {
     val appScope = rememberCoroutineScope()
     var crypto by remember { mutableStateOf<Crypto?>(null) }
     var needsSetup by remember { mutableStateOf(!Vault.isSetup(context)) }
-    var darkTheme by remember { mutableStateOf(AppPreferences.isDarkTheme(context)) }
+    var themeMode by remember { mutableStateOf(AppPreferences.getThemeMode(context)) }
+    val systemDarkTheme = isSystemInDarkTheme()
+    val darkTheme = resolveDarkTheme(themeMode, systemDarkTheme)
     var biometricEnabled by remember { mutableStateOf(BiometricVault.isEnabled(context)) }
     var biometricOfferPending by remember { mutableStateOf(AppPreferences.isInitialBiometricOfferPending(context)) }
     var biometricOfferBusy by remember { mutableStateOf(false) }
@@ -225,7 +228,7 @@ private fun UmbraApp(activity: MainActivity) {
                 biometricEnabled = false
                 panicPasswordConfigured = false
                 hiddenVaultConfigured = false
-                darkTheme = true
+                themeMode = AppThemeMode.SYSTEM
                 screenshotBlockingEnabled = false
                 autoLockMinutes = 0
                 wipeFailed = false
@@ -374,6 +377,7 @@ private fun UmbraApp(activity: MainActivity) {
                     activity = activity,
                     crypto = crypto!!,
                     darkTheme = darkTheme,
+                    themeMode = themeMode,
                     biometricEnabled = biometricEnabled,
                     panicPasswordConfigured = panicPasswordConfigured,
                     hiddenVaultConfigured = hiddenVaultConfigured,
@@ -381,9 +385,9 @@ private fun UmbraApp(activity: MainActivity) {
                     screenshotBlockingEnabled = screenshotBlockingEnabled,
                     autoLockMinutes = autoLockMinutes,
                     onLock = lockMainVault,
-                    onThemeChange = { enabled ->
-                        darkTheme = enabled
-                        AppPreferences.setDarkTheme(context, enabled)
+                    onThemeModeChange = { mode ->
+                        themeMode = mode
+                        AppPreferences.setThemeMode(context, mode)
                     },
                     onScreenshotBlockingChange = { enabled ->
                         screenshotBlockingEnabled = enabled
@@ -397,7 +401,7 @@ private fun UmbraApp(activity: MainActivity) {
                     onHiddenVaultConfiguredChange = { hiddenVaultConfigured = it },
                     onBackupRestored = { restored ->
                         crypto = restored.crypto
-                        darkTheme = restored.settings.darkTheme
+                        themeMode = restored.settings.themeMode
                         screenshotBlockingEnabled = restored.settings.screenshotBlocking
                         autoLockMinutes = restored.settings.autoLockMinutes
                         hiddenVaultConfigured = restored.hiddenVaultConfigured
@@ -774,6 +778,7 @@ private fun MainScreen(
     activity: MainActivity,
     crypto: Crypto,
     darkTheme: Boolean,
+    themeMode: AppThemeMode,
     biometricEnabled: Boolean,
     panicPasswordConfigured: Boolean,
     hiddenVaultConfigured: Boolean,
@@ -781,7 +786,7 @@ private fun MainScreen(
     screenshotBlockingEnabled: Boolean,
     autoLockMinutes: Int,
     onLock: () -> Unit,
-    onThemeChange: (Boolean) -> Unit,
+    onThemeModeChange: (AppThemeMode) -> Unit,
     onScreenshotBlockingChange: (Boolean) -> Unit,
     onAutoLockChange: (Int) -> Unit,
     onPanicPasswordConfiguredChange: (Boolean) -> Unit,
@@ -946,12 +951,13 @@ private fun MainScreen(
             onBackupRestored = onBackupRestored,
             onBackupSessionRecovered = onBackupSessionRecovered,
             darkTheme = darkTheme,
+            themeMode = themeMode,
             biometricEnabled = biometricEnabled,
             panicPasswordConfigured = panicPasswordConfigured,
             hiddenVaultConfigured = hiddenVaultConfigured,
             screenshotBlockingEnabled = screenshotBlockingEnabled,
             autoLockMinutes = autoLockMinutes,
-            onThemeChange = onThemeChange,
+            onThemeModeChange = onThemeModeChange,
             onScreenshotBlockingChange = onScreenshotBlockingChange,
             onAutoLockChange = onAutoLockChange,
             onPanicPasswordConfiguredChange = onPanicPasswordConfiguredChange,
@@ -2269,12 +2275,13 @@ private fun SettingsScreen(
     onBackupRestored: (BackupRestoreResult) -> Unit,
     onBackupSessionRecovered: (Crypto) -> Unit,
     darkTheme: Boolean,
+    themeMode: AppThemeMode,
     biometricEnabled: Boolean,
     panicPasswordConfigured: Boolean,
     hiddenVaultConfigured: Boolean,
     screenshotBlockingEnabled: Boolean,
     autoLockMinutes: Int,
-    onThemeChange: (Boolean) -> Unit,
+    onThemeModeChange: (AppThemeMode) -> Unit,
     onScreenshotBlockingChange: (Boolean) -> Unit,
     onAutoLockChange: (Int) -> Unit,
     onPanicPasswordConfiguredChange: (Boolean) -> Unit,
@@ -2783,26 +2790,43 @@ private fun SettingsScreen(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
-            Text("Umbra · версия 1.4.14", style = MaterialTheme.typography.labelMedium,
+            Text("Umbra · версия 1.4.26", style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("Пакет: infernics.umbra", style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(22.dp))
             Text("Внешний вид", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            SettingRow(
-                title = "Оформление",
-                subtitle = if (darkTheme) "Выбрана тёмная графитовая тема" else "Выбрана светлая нейтральная тема"
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+                Text("Оформление", style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    when (themeMode) {
+                        AppThemeMode.SYSTEM -> "Тема автоматически следует настройкам устройства"
+                        AppThemeMode.LIGHT -> "Выбрана светлая нейтральная тема"
+                        AppThemeMode.DARK -> "Выбрана тёмная графитовая тема"
+                    },
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     FilterChip(
-                        selected = !darkTheme,
-                        onClick = { onThemeChange(false) },
+                        selected = themeMode == AppThemeMode.SYSTEM,
+                        onClick = { onThemeModeChange(AppThemeMode.SYSTEM) },
+                        label = { Text("Как на устройстве") }
+                    )
+                    FilterChip(
+                        selected = themeMode == AppThemeMode.LIGHT,
+                        onClick = { onThemeModeChange(AppThemeMode.LIGHT) },
                         label = { Text("Светлая") }
                     )
                     FilterChip(
-                        selected = darkTheme,
-                        onClick = { onThemeChange(true) },
+                        selected = themeMode == AppThemeMode.DARK,
+                        onClick = { onThemeModeChange(AppThemeMode.DARK) },
                         label = { Text("Тёмная") }
                     )
                 }

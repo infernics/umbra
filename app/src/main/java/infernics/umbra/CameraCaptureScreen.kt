@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,6 +77,9 @@ internal fun CameraCaptureScreen(
     }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val providerState = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var previewViewState by remember { mutableStateOf<PreviewView?>(null) }
+    var cameraAvailability by remember { mutableStateOf<Pair<Boolean, Boolean>?>(null) }
+    var lensFacing by remember { mutableStateOf(CameraSelector.LENS_FACING_BACK) }
     val screenActive = remember { AtomicBoolean(true) }
 
     var hasCameraPermission by remember {
@@ -89,6 +93,7 @@ internal fun CameraCaptureScreen(
     var capturing by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var statusMessage by remember { mutableStateOf("Фотографии сохраняются сразу в зашифрованное хранилище.") }
+    val canSwitchCamera = cameraAvailability?.let { it.first && it.second } == true
 
     
     BackHandler {
@@ -126,6 +131,60 @@ internal fun CameraCaptureScreen(
         }
     }
 
+    // Bind the selected lens from state so switching cameras uses the same preview
+    // and capture pipeline as the initial camera. Captured bytes still go directly
+    // to the encrypted repository below.
+    LaunchedEffect(hasCameraPermission, providerState.value, previewViewState, lensFacing) {
+        val provider = providerState.value
+        val previewView = previewViewState
+        if (!hasCameraPermission || provider == null || previewView == null || !screenActive.get()) {
+            return@LaunchedEffect
+        }
+
+        cameraReady = false
+        imageCapture = null
+        cameraError = null
+
+        try {
+            val selector = CameraSelector.Builder()
+                .requireLensFacing(lensFacing)
+                .build()
+            check(provider.hasCamera(selector)) {
+                if (lensFacing == CameraSelector.LENS_FACING_FRONT)
+                    "Передняя камера недоступна на этом устройстве."
+                else
+                    "Задняя камера недоступна на этом устройстве."
+            }
+
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+            val capture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setJpegQuality(94)
+                .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
+                .build()
+
+            provider.unbindAll()
+            provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+            if (screenActive.get()) {
+                imageCapture = capture
+                cameraReady = true
+                cameraError = null
+            } else {
+                provider.unbind(preview, capture)
+            }
+        } catch (error: Exception) {
+            if (screenActive.get()) {
+                imageCapture = null
+                cameraReady = false
+                cameraError = error.message?.take(180)
+                    ?.let { "Не удалось запустить камеру: $it" }
+                    ?: "Не удалось запустить камеру."
+            }
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxSize().background(Color.Black),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -157,36 +216,23 @@ internal fun CameraCaptureScreen(
                         PreviewView(viewContext).apply {
                             scaleType = PreviewView.ScaleType.FILL_CENTER
                             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            previewViewState = this
+
                             val cameraProviderFuture = ProcessCameraProvider.getInstance(viewContext)
                             cameraProviderFuture.addListener({
                                 if (screenActive.get()) {
                                     try {
                                         val provider = cameraProviderFuture.get()
-                                        val selector = when {
-                                            provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) ->
-                                                CameraSelector.DEFAULT_BACK_CAMERA
-                                            provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) ->
-                                                CameraSelector.DEFAULT_FRONT_CAMERA
-                                            else -> error("Камера не найдена на этом устройстве")
+                                        val hasBackCamera = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
+                                        val hasFrontCamera = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)
+                                        if (!hasBackCamera && !hasFrontCamera) {
+                                            error("Камера не найдена на этом устройстве")
                                         }
-                                        val preview = Preview.Builder().build().also {
-                                            it.setSurfaceProvider(surfaceProvider)
+                                        cameraAvailability = hasBackCamera to hasFrontCamera
+                                        if (!hasBackCamera) {
+                                            lensFacing = CameraSelector.LENS_FACING_FRONT
                                         }
-                                        val capture = ImageCapture.Builder()
-                                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                                            .setJpegQuality(94)
-                                            .setTargetRotation(display?.rotation ?: Surface.ROTATION_0)
-                                            .build()
-                                        provider.unbindAll()
-                                        provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
-                                        if (screenActive.get()) {
-                                            providerState.value = provider
-                                            imageCapture = capture
-                                            cameraReady = true
-                                            cameraError = null
-                                        } else {
-                                            provider.unbind(preview, capture)
-                                        }
+                                        providerState.value = provider
                                     } catch (error: Exception) {
                                         if (screenActive.get()) {
                                             cameraError = error.message?.take(180)
@@ -210,6 +256,36 @@ internal fun CameraCaptureScreen(
                         Icon(Icons.Default.ArrowBack, contentDescription = "Назад", tint = Color.White)
                     }
                     Text("Камера Umbra", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.weight(1f))
+                    if (canSwitchCamera) {
+                        IconButton(
+                            onClick = {
+                                if (!capturing && cameraReady) {
+                                    cameraReady = false
+                                    imageCapture = null
+                                    cameraError = null
+                                    lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                        CameraSelector.LENS_FACING_FRONT
+                                    } else {
+                                        CameraSelector.LENS_FACING_BACK
+                                    }
+                                    statusMessage = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                                        "Выбрана фронтальная камера."
+                                    } else {
+                                        "Выбрана основная камера."
+                                    }
+                                }
+                            },
+                            enabled = cameraReady && !capturing
+                        ) {
+                            Icon(
+                                Icons.Default.Cameraswitch,
+                                contentDescription = if (lensFacing == CameraSelector.LENS_FACING_BACK)
+                                    "Переключить на фронтальную камеру" else "Переключить на заднюю камеру",
+                                tint = Color.White
+                            )
+                        }
+                    }
                 }
 
                 if (!cameraReady && cameraError == null) {

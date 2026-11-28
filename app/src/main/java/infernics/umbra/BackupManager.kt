@@ -25,6 +25,7 @@ import java.util.zip.ZipOutputStream
 
 internal data class BackupSettings(
     val darkTheme: Boolean,
+    val themeMode: AppThemeMode = if (darkTheme) AppThemeMode.DARK else AppThemeMode.LIGHT,
     val screenshotBlocking: Boolean,
     val autoLockMinutes: Int
 )
@@ -793,8 +794,17 @@ internal object BackupManager {
     private fun parseSettings(json: JSONObject): BackupSettings {
         val autoLock = json.optInt("autoLockMinutes", 0)
         require(autoLock in AutoLockPolicy.supportedMinutes) { "В резервной копии указана неизвестная настройка автоблокировки." }
+        val darkTheme = json.optBoolean("darkTheme", true)
+        val storedThemeMode = if (json.has("themeMode")) json.optString("themeMode") else null
+        val themeMode = if (storedThemeMode == null) {
+            if (darkTheme) AppThemeMode.DARK else AppThemeMode.LIGHT
+        } else {
+            AppThemeMode.fromStorageValue(storedThemeMode)
+                ?: throw IllegalArgumentException("В резервной копии указана неизвестная тема оформления.")
+        }
         return BackupSettings(
-            darkTheme = json.optBoolean("darkTheme", true),
+            darkTheme = darkTheme,
+            themeMode = themeMode,
             screenshotBlocking = json.optBoolean("screenshotBlocking", false),
             autoLockMinutes = autoLock
         )
@@ -802,6 +812,7 @@ internal object BackupManager {
 
     private fun settingsToJson(settings: BackupSettings): JSONObject = JSONObject()
         .put("darkTheme", settings.darkTheme)
+        .put("themeMode", settings.themeMode.storageValue)
         .put("screenshotBlocking", settings.screenshotBlocking)
         .put("autoLockMinutes", settings.autoLockMinutes)
 

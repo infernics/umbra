@@ -1,19 +1,74 @@
 package infernics.umbra
 
 import android.content.Context
+import android.content.res.Configuration
+
+internal enum class AppThemeMode(val storageValue: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark");
+
+    companion object {
+        fun fromStorageValue(value: String?): AppThemeMode? =
+            values().firstOrNull { it.storageValue == value }
+    }
+}
+
+internal fun resolveDarkTheme(mode: AppThemeMode, systemIsDark: Boolean): Boolean = when (mode) {
+    AppThemeMode.SYSTEM -> systemIsDark
+    AppThemeMode.LIGHT -> false
+    AppThemeMode.DARK -> true
+}
 
 object AppPreferences {
     private const val FILE_NAME = "umbra_preferences"
     private const val KEY_DARK_THEME = "dark_theme"
+    private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_SCREENSHOT_BLOCKING = "screenshot_blocking"
     private const val KEY_AUTO_LOCK_MINUTES = "auto_lock_minutes"
     private const val KEY_INITIAL_BIOMETRIC_OFFER_PENDING = "initial_biometric_offer_pending"
 
-    fun isDarkTheme(context: Context): Boolean =
-        preferences(context).getBoolean(KEY_DARK_THEME, true)
+    internal fun getThemeMode(context: Context): AppThemeMode {
+        val prefs = preferences(context)
+        val storedMode = prefs.getString(KEY_THEME_MODE, null)
+        if (storedMode != null) {
+            return AppThemeMode.fromStorageValue(storedMode) ?: AppThemeMode.SYSTEM
+        }
+
+        // Preserve an explicitly chosen theme from older app versions.
+        // A missing legacy key means the user never changed the old default,
+        // so the new default should follow the Android system setting.
+        return if (prefs.contains(KEY_DARK_THEME)) {
+            if (prefs.getBoolean(KEY_DARK_THEME, true)) AppThemeMode.DARK else AppThemeMode.LIGHT
+        } else {
+            AppThemeMode.SYSTEM
+        }
+    }
+
+    fun isDarkTheme(context: Context): Boolean = when (getThemeMode(context)) {
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.SYSTEM ->
+            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+    }
+
+    internal fun setThemeMode(context: Context, mode: AppThemeMode) {
+        val legacyDarkValue = when (mode) {
+            AppThemeMode.DARK -> true
+            AppThemeMode.LIGHT -> false
+            AppThemeMode.SYSTEM ->
+                (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+        }
+        preferences(context).edit()
+            .putString(KEY_THEME_MODE, mode.storageValue)
+            .putBoolean(KEY_DARK_THEME, legacyDarkValue)
+            .apply()
+    }
 
     fun setDarkTheme(context: Context, enabled: Boolean) {
-        preferences(context).edit().putBoolean(KEY_DARK_THEME, enabled).apply()
+        setThemeMode(context, if (enabled) AppThemeMode.DARK else AppThemeMode.LIGHT)
     }
 
     fun isScreenshotBlockingEnabled(context: Context): Boolean =
@@ -43,6 +98,7 @@ object AppPreferences {
 
     internal fun backupSettings(context: Context): BackupSettings = BackupSettings(
         darkTheme = isDarkTheme(context),
+        themeMode = getThemeMode(context),
         screenshotBlocking = isScreenshotBlockingEnabled(context),
         autoLockMinutes = getAutoLockMinutes(context)
     )
@@ -52,6 +108,7 @@ object AppPreferences {
         check(
             preferences(context).edit()
                 .putBoolean(KEY_DARK_THEME, settings.darkTheme)
+                .putString(KEY_THEME_MODE, settings.themeMode.storageValue)
                 .putBoolean(KEY_SCREENSHOT_BLOCKING, settings.screenshotBlocking)
                 .putInt(KEY_AUTO_LOCK_MINUTES, settings.autoLockMinutes)
                 .commit()
