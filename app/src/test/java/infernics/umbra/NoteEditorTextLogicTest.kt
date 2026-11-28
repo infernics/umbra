@@ -213,7 +213,12 @@ class NoteEditorTextLogicTest {
         val styles = editorBlocksFromValue(finalValue, emptyList()).single().textStyles
 
         assertTrue(styles.any { it.start == 0 && it.end == 3 && it.bold })
-        assertTrue(styles.any { it.start == 3 && it.end == 4 && !it.bold })
+        // Default formatting is intentionally sparse in DocumentBlock.textStyles:
+        // the plain trailing character must not have a bold range saved for it.
+        assertTrue(finalValue.spanStyles.any { range ->
+            range.start <= 3 && range.end >= 4 && range.item.fontWeight == FontWeight.Normal
+        })
+        assertFalse(styles.any { it.start < 4 && it.end > 3 && it.bold })
     }
 
     @Test
@@ -300,7 +305,13 @@ class NoteEditorTextLogicTest {
         val styles = editorBlocksFromValue(plainInsertion, emptyList()).single().textStyles
 
         assertTrue(styles.any { it.start == 0 && it.end == 2 && it.bold })
-        assertTrue(styles.any { it.start == 2 && it.end == 3 && !it.bold })
+        // Plain text is represented by the absence of a saved style range;
+        // the live AnnotatedString still carries an explicit Normal override
+        // so it does not inherit the bold style from adjacent characters.
+        assertTrue(plainInsertion.spanStyles.any { range ->
+            range.start <= 2 && range.end >= 3 && range.item.fontWeight == FontWeight.Normal
+        })
+        assertFalse(styles.any { it.start < 3 && it.end > 2 && it.bold })
         assertTrue(styles.any { it.start == 3 && it.end == 5 && it.bold })
     }
 
