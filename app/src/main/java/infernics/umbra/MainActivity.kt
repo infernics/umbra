@@ -72,6 +72,8 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -1024,12 +1026,52 @@ private fun NotesHomeScreen(
     var loaded by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Note?>(null) }
     var editingIsNew by remember { mutableStateOf(true) }
+    var pendingPinNote by remember { mutableStateOf<Note?>(null) }
+    var notePinInput by remember { mutableStateOf("") }
+    var notePinError by remember { mutableStateOf<String?>(null) }
 
     suspend fun reload() {
         notes = withContext(Dispatchers.IO) { repository.loadAll() }
         loaded = true
     }
     LaunchedEffect(crypto) { reload() }
+
+    if (pendingPinNote != null) AlertDialog(
+        onDismissRequest = { pendingPinNote = null; notePinInput = ""; notePinError = null },
+        title = { Text("Защищённая заметка") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Введите PIN для чтения заметки.")
+                OutlinedTextField(
+                    value = notePinInput,
+                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinInput = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    label = { Text("PIN") }
+                )
+                if (notePinError != null) Text(notePinError!!, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val candidate = pendingPinNote ?: return@TextButton
+                val salt = candidate.pinSalt
+                val hash = candidate.pinHash
+                if (salt != null && hash != null && PinCode.verify(notePinInput, salt, hash)) {
+                    editing = candidate
+                    editingIsNew = false
+                    pendingPinNote = null
+                    notePinInput = ""
+                    notePinError = null
+                } else {
+                    notePinInput = ""
+                    notePinError = "Неверный PIN."
+                }
+            }) { Text("Открыть") }
+        },
+        dismissButton = { TextButton(onClick = { pendingPinNote = null; notePinInput = "" }) { Text("Отмена") } }
+    )
 
     val current = editing
     if (current != null) {
@@ -1070,7 +1112,13 @@ private fun NotesHomeScreen(
                 )
                 editingIsNew = true
             },
-            onOpen = { editing = it; editingIsNew = false },
+            onOpen = {
+                if (isNotePinProtected(it)) {
+                    pendingPinNote = it
+                    notePinInput = ""
+                    notePinError = null
+                } else { editing = it; editingIsNew = false }
+            },
             onReorder = { fromId, toId ->
                 val reordered = swapNotePositions(notes, fromId, toId)
                 if (reordered !== notes) {
@@ -1296,7 +1344,8 @@ private fun NotesListScreen(
                                         .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
                                     Text(
-                                        note.title.ifBlank { "Без названия" },
+                                        if (isNotePinProtected(note)) "Защищённая заметка"
+                                        else note.title.ifBlank { "Без названия" },
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     val preview = note.blocks
@@ -1306,7 +1355,7 @@ private fun NotesListScreen(
                                         .filter { it.isNotBlank() }
                                         .joinToString(" · ")
                                         .ifBlank { note.body.trim() }
-                                    if (preview.isNotBlank() && !hideNotePreviews) {
+                                    if (preview.isNotBlank() && !hideNotePreviews && !isNotePinProtected(note)) {
                                         Spacer(Modifier.height(5.dp))
                                         Text(preview, maxLines = 2,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1430,18 +1479,18 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-// Each checklist row starts with a zero-width state marker and three em spaces.
-// The spaces reserve the checkbox column on the first line; paragraph indentation
-// reserves the same column on every wrapped continuation line.
-internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003\u2003"
-internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003\u2003"
-internal const val NOTE_CHECKBOX_MARKER_LENGTH = 4
+// Checklist rows use only a zero-width state marker. The paragraph indent reserves
+// the checkbox column identically on the first and every wrapped continuation line.
+internal const val NOTE_CHECKBOX_EMPTY = "\u200B"
+internal const val NOTE_CHECKBOX_DONE = "\u200C"
+internal const val NOTE_CHECKBOX_MARKER_LENGTH = 1
 
 internal data class EditorTypingFormat(
     val bold: Boolean = false,
     val italic: Boolean = false,
     val underline: Boolean = false,
-    val strikethrough: Boolean = false
+    val strikethrough: Boolean = false,
+    val colorArgb: Int? = null
 )
 
 internal data class EditorTextChange(
@@ -1548,6 +1597,7 @@ private fun formatAt(annotated: AnnotatedString, requestedOffset: Int): EditorTy
     var italic = false
     var underline = false
     var strikethrough = false
+    var colorArgb: Int? = null
     annotated.spanStyles.forEach { range ->
         if (probe >= range.start && probe < range.end) {
             range.item.fontWeight?.let { bold = it == FontWeight.Bold }
@@ -1558,9 +1608,10 @@ private fun formatAt(annotated: AnnotatedString, requestedOffset: Int): EditorTy
                 underline = decoration.contains(TextDecoration.Underline)
                 strikethrough = decoration.contains(TextDecoration.LineThrough)
             }
+            if (range.item.color != Color.Unspecified) colorArgb = range.item.color.toArgb()
         }
     }
-    return EditorTypingFormat(bold, italic, underline, strikethrough)
+    return EditorTypingFormat(bold, italic, underline, strikethrough, colorArgb)
 }
 
 private fun editorFormatAtSelection(
@@ -1575,7 +1626,8 @@ private fun editorFormatAtSelection(
         bold = selectedFormats.all { it.bold },
         italic = selectedFormats.all { it.italic },
         underline = selectedFormats.all { it.underline },
-        strikethrough = selectedFormats.all { it.strikethrough }
+        strikethrough = selectedFormats.all { it.strikethrough },
+        colorArgb = selectedFormats.map { it.colorArgb }.distinct().singleOrNull()
     )
 }
 
@@ -1589,7 +1641,7 @@ private fun stylesFromAnnotatedString(
     if (end <= start) return emptyList()
     val relevant = annotated.spanStyles.filter { range ->
         range.start < end && range.end > start && (
-            range.item.fontWeight != null || range.item.fontStyle != null || range.item.textDecoration != null
+            range.item.fontWeight != null || range.item.fontStyle != null || range.item.textDecoration != null || range.item.color != Color.Unspecified
         )
     }
     if (relevant.isEmpty()) return emptyList()
@@ -1599,6 +1651,7 @@ private fun stylesFromAnnotatedString(
         var italic = false
         var underline = false
         var strikethrough = false
+        var colorArgb: Int? = null
         relevant.forEach { range ->
             if (index >= range.start && index < range.end) {
                 range.item.fontWeight?.let { bold = it == FontWeight.Bold }
@@ -1609,9 +1662,10 @@ private fun stylesFromAnnotatedString(
                     underline = decoration.contains(TextDecoration.Underline)
                     strikethrough = decoration.contains(TextDecoration.LineThrough)
                 }
+                if (range.item.color != Color.Unspecified) colorArgb = range.item.color.toArgb()
             }
         }
-        return EditorTypingFormat(bold, italic, underline, strikethrough)
+        return EditorTypingFormat(bold, italic, underline, strikethrough, colorArgb)
     }
 
     val result = mutableListOf<NoteTextStyle>()
@@ -1622,7 +1676,7 @@ private fun stylesFromAnnotatedString(
         if (current != previous) {
             result += NoteTextStyle(
                 runStart - start, index - start,
-                previous.bold, previous.italic, previous.underline, previous.strikethrough
+                previous.bold, previous.italic, previous.underline, previous.strikethrough, previous.colorArgb
             )
             runStart = index
             previous = current
@@ -1630,7 +1684,7 @@ private fun stylesFromAnnotatedString(
     }
     result += NoteTextStyle(
         runStart - start, end - start,
-        previous.bold, previous.italic, previous.underline, previous.strikethrough
+        previous.bold, previous.italic, previous.underline, previous.strikethrough, previous.colorArgb
     )
     return result
 }
@@ -1668,7 +1722,8 @@ internal fun buildEditorBody(
                         fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic
                             else androidx.compose.ui.text.font.FontStyle.Normal,
                         textDecoration = if (decorations.isEmpty()) TextDecoration.None
-                            else TextDecoration.combine(decorations)
+                            else TextDecoration.combine(decorations),
+                        color = style.colorArgb?.let { Color(it) } ?: Color.Unspecified
                     ),
                     start,
                     end
@@ -1681,7 +1736,7 @@ internal fun buildEditorBody(
                 ParagraphStyle(
                     lineHeight = 24.sp,
                     textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
-                        TextIndent(firstLine = 0.sp, restLine = 54.sp)
+                        TextIndent(firstLine = 54.sp, restLine = 54.sp)
                     } else {
                         TextIndent(firstLine = 0.sp, restLine = 0.sp)
                     }
@@ -1726,7 +1781,7 @@ internal fun editorBlocksFromValue(
             textStyles = stylesFromAnnotatedString(value, contentStart, lineEnd).map { style ->
                 if (stripCheckboxDerivedStrike) style.copy(strikethrough = false) else style
             }.filter { style ->
-                style.bold || style.italic || style.underline || style.strikethrough
+                style.bold || style.italic || style.underline || style.strikethrough || style.colorArgb != null
             }
         )
         lineIndex++
@@ -1755,7 +1810,8 @@ internal fun applyTypingFormat(
                 fontStyle = if (format.italic) androidx.compose.ui.text.font.FontStyle.Italic
                     else androidx.compose.ui.text.font.FontStyle.Normal,
                 textDecoration = if (decorations.isEmpty()) TextDecoration.None
-                    else TextDecoration.combine(decorations)
+                    else TextDecoration.combine(decorations),
+                color = format.colorArgb?.let { Color(it) } ?: Color.Unspecified
             ),
             start.coerceIn(0, source.length),
             end.coerceIn(start, source.length)
@@ -1984,6 +2040,123 @@ internal fun restoreEditorTextFieldValue(
     )
 }
 
+private fun buildEditorBlockText(block: DocumentBlock): AnnotatedString = buildAnnotatedString {
+    append(block.text)
+    if (block.checked && block.text.isNotEmpty()) {
+        addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), 0, block.text.length)
+    }
+    block.textStyles.forEach { style ->
+        val start = style.start.coerceIn(0, block.text.length)
+        val end = style.end.coerceIn(start, block.text.length)
+        if (end > start) {
+            val decorations = buildList {
+                if (style.underline) add(TextDecoration.Underline)
+                if (style.strikethrough || block.checked) add(TextDecoration.LineThrough)
+            }
+            addStyle(
+                SpanStyle(
+                    fontWeight = if (style.bold) FontWeight.Bold else FontWeight.Normal,
+                    fontStyle = if (style.italic) androidx.compose.ui.text.font.FontStyle.Italic
+                        else androidx.compose.ui.text.font.FontStyle.Normal,
+                    textDecoration = if (decorations.isEmpty()) TextDecoration.None
+                        else TextDecoration.combine(decorations),
+                    color = style.colorArgb?.let { Color(it) } ?: Color.Unspecified
+                ),
+                start,
+                end
+            )
+        }
+    }
+}
+
+private fun storedStylesForEditorBlock(block: DocumentBlock, annotated: AnnotatedString): List<NoteTextStyle> =
+    stylesFromAnnotatedString(annotated, 0, annotated.length).map { style ->
+        // Checked-state line-through is presentation, not user formatting.
+        if (block.checked) style.copy(strikethrough = false) else style
+    }.filter { style ->
+        style.bold || style.italic || style.underline || style.strikethrough || style.colorArgb != null
+    }
+
+internal fun removeTextColorFromStyles(
+    styles: List<NoteTextStyle>,
+    selectionStart: Int,
+    selectionEnd: Int
+): List<NoteTextStyle> {
+    if (selectionEnd <= selectionStart) return styles
+    return buildList {
+        styles.forEach { style ->
+            if (style.end <= selectionStart || style.start >= selectionEnd) {
+                add(style)
+            } else {
+                if (style.start < selectionStart) add(style.copy(end = selectionStart))
+                val middleStart = maxOf(style.start, selectionStart)
+                val middleEnd = minOf(style.end, selectionEnd)
+                val middle = style.copy(start = middleStart, end = middleEnd, colorArgb = null)
+                if (middle.bold || middle.italic || middle.underline || middle.strikethrough) add(middle)
+                if (style.end > selectionEnd) add(style.copy(start = selectionEnd))
+            }
+        }
+    }.filter { it.end > it.start }
+}
+
+internal data class EditorBlockSplit(
+    val blocks: List<DocumentBlock>,
+    val targetIndex: Int,
+    val targetOffset: Int
+)
+
+/**
+ * Splits a single editor field into independent document blocks. Checklist
+ * controls are not encoded in text, so wrapped lines can never flow underneath
+ * a checkbox column. A bare Enter on an empty checklist item exits the list.
+ */
+internal fun splitEditorBlockOnEnter(
+    block: DocumentBlock,
+    annotated: AnnotatedString,
+    cursor: Int
+): EditorBlockSplit {
+    val text = annotated.text
+    if (block.type == DocumentBlockType.CHECKLIST && block.text.isEmpty() && text == "\n") {
+        return EditorBlockSplit(
+            blocks = listOf(block.copy(type = DocumentBlockType.PARAGRAPH, checked = false, text = "", textStyles = emptyList())),
+            targetIndex = 0,
+            targetOffset = 0
+        )
+    }
+
+    val ranges = mutableListOf<IntRange>()
+    var start = 0
+    text.forEachIndexed { index, char ->
+        if (char == '\n') {
+            ranges += start until index
+            start = index + 1
+        }
+    }
+    ranges += start until text.length
+
+    val splitBlocks = ranges.mapIndexed { index, range ->
+        val segmentStart = range.first.coerceIn(0, text.length)
+        val segmentEnd = if (range.isEmpty()) segmentStart else (range.last + 1).coerceIn(segmentStart, text.length)
+        val segmentText = text.substring(segmentStart, segmentEnd)
+        val segmentAnnotated = buildAnnotatedString {
+            append(annotated.subSequence(segmentStart, segmentEnd))
+        }
+        val styles = storedStylesForEditorBlock(block.copy(checked = if (index == 0) block.checked else false), segmentAnnotated)
+        block.copy(
+            id = if (index == 0) block.id else DocumentBlock().id,
+            type = block.type,
+            text = segmentText,
+            checked = if (index == 0) block.checked else false,
+            textStyles = styles
+        )
+    }
+    val safeCursor = cursor.coerceIn(0, text.length)
+    val targetIndex = text.substring(0, safeCursor).count { it == '\n' }.coerceIn(0, splitBlocks.lastIndex)
+    val lastNewline = text.lastIndexOf('\n', (safeCursor - 1).coerceAtLeast(0))
+    val targetOffset = (safeCursor - (lastNewline + 1)).coerceIn(0, splitBlocks[targetIndex].text.length)
+    return EditorBlockSplit(splitBlocks, targetIndex, targetOffset)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NoteEditorScreen(
@@ -1995,42 +2168,35 @@ private fun NoteEditorScreen(
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
     var noteColorArgb by remember(note.id) { mutableStateOf(note.colorArgb) }
-    val checkboxMarkerColor = MaterialTheme.colorScheme.primary
+    var notePinSalt by remember(note.id) { mutableStateOf(note.pinSalt) }
+    var notePinHash by remember(note.id) { mutableStateOf(note.pinHash) }
+    var showNotePinDialog by remember(note.id) { mutableStateOf(false) }
+    var notePinFirst by remember(note.id) { mutableStateOf("") }
+    var notePinSecond by remember(note.id) { mutableStateOf("") }
+    var notePinDialogError by remember(note.id) { mutableStateOf<String?>(null) }
+    var showColorMenu by remember(note.id) { mutableStateOf(false) }
+    var showTextColorMenu by remember(note.id) { mutableStateOf(false) }
     val checkedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     var blocks by remember(note.id) {
         mutableStateOf(
             note.blocks.ifEmpty { migrateLegacyDocument(note.kind, note.body, note.textStyles, note.checklist) }
-                .filter { it.text.isNotBlank() }
                 .ifEmpty { listOf(DocumentBlock()) }
         )
     }
-    var bodyValue by remember(note.id) {
-        mutableStateOf(buildEditorBody(blocks, checkboxMarkerColor, checkedTextColor).let { body ->
-            TextFieldValue(body, selection = TextRange(body.length))
+    var fieldValues by remember(note.id) {
+        mutableStateOf(blocks.associate { block ->
+            block.id to TextFieldValue(buildEditorBlockText(block), selection = TextRange(block.text.length))
         })
     }
-    var checklistMode by remember(note.id) {
-        mutableStateOf(blocks.firstOrNull()?.type == DocumentBlockType.CHECKLIST)
-    }
-    var typingFormat by remember(note.id) {
-        val initialBody = buildEditorBody(blocks, checkboxMarkerColor, checkedTextColor)
-        mutableStateOf(formatAt(initialBody, initialBody.length))
-    }
+    var activeBlockId by remember(note.id) { mutableStateOf(blocks.first().id) }
+    var typingFormat by remember(note.id) { mutableStateOf(EditorTypingFormat()) }
+    var pendingFocus by remember(note.id) { mutableStateOf<Pair<String, Int>?>(null) }
+    val focusRequesters = remember(note.id) { mutableMapOf<String, FocusRequester>() }
     var dirty by remember(note.id) { mutableStateOf(false) }
     var hasBeenEdited by remember(note.id) { mutableStateOf(false) }
     var saveStatus by remember(note.id) { mutableStateOf("") }
     var editRevision by remember(note.id) { mutableStateOf(0) }
     var editedAt by remember(note.id) { mutableStateOf(note.updatedAt) }
-    var bodyTextLayout by remember(note.id) { mutableStateOf<TextLayoutResult?>(null) }
-    val bodyFocusRequester = remember(note.id) { FocusRequester() }
-    val bodyAreaInteractionSource = remember(note.id) { MutableInteractionSource() }
-
-    LaunchedEffect(note.id, checkboxMarkerColor, checkedTextColor) {
-        val parsed = editorBlocksFromValue(bodyValue.annotatedString, blocks)
-        blocks = parsed
-        val refreshed = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
-        bodyValue = TextFieldValue(refreshed, selection = bodyValue.selection, composition = bodyValue.composition)
-    }
 
     fun markDirty() {
         dirty = true
@@ -2040,35 +2206,128 @@ private fun NoteEditorScreen(
         saveStatus = "Есть несохранённые изменения"
     }
 
-    fun setBodyValue(value: TextFieldValue, markAsDirty: Boolean = true) {
-        val parsed = editorBlocksFromValue(value.annotatedString, blocks)
-        blocks = parsed
-        val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
-        bodyValue = TextFieldValue(rendered, selection = value.selection)
-        val lineStart = editorLineStartAt(value.text, value.selection.end)
-        checklistMode = value.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-            value.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-        if (markAsDirty) markDirty()
+    fun valueFor(block: DocumentBlock): TextFieldValue = fieldValues[block.id]
+        ?: TextFieldValue(buildEditorBlockText(block), selection = TextRange(block.text.length))
+
+    fun updateBlockValue(blockId: String, value: TextFieldValue, updateText: Boolean = true) {
+        fieldValues = fieldValues + (blockId to value)
+        if (updateText) {
+            val current = blocks.firstOrNull { it.id == blockId } ?: return
+            val styles = storedStylesForEditorBlock(current, value.annotatedString)
+            blocks = blocks.map { if (it.id == blockId) it.copy(text = value.text, textStyles = styles) else it }
+        }
+    }
+
+    fun requestActiveFocus() {
+        focusRequesters[activeBlockId]?.requestFocus()
+    }
+
+    fun mergeWithPreviousBlock(block: DocumentBlock): Boolean {
+        val index = blocks.indexOfFirst { it.id == block.id }
+        if (index <= 0) return false
+        val previous = blocks[index - 1]
+        val previousValue = valueFor(previous)
+        val currentValue = valueFor(block)
+        val mergedAnnotated = buildAnnotatedString {
+            append(previousValue.annotatedString)
+            append(currentValue.annotatedString)
+        }
+        val mergedBlock = previous.copy(
+            text = mergedAnnotated.text,
+            textStyles = storedStylesForEditorBlock(previous, mergedAnnotated)
+        )
+        val mergedBlocks = blocks.toMutableList().apply {
+            set(index - 1, mergedBlock)
+            removeAt(index)
+        }
+        blocks = mergedBlocks
+        fieldValues = (fieldValues - previous.id - block.id) + (
+            previous.id to TextFieldValue(
+                buildEditorBlockText(mergedBlock),
+                selection = TextRange(previous.text.length)
+            )
+        )
+        activeBlockId = previous.id
+        pendingFocus = previous.id to previous.text.length
+        markDirty()
+        return true
+    }
+
+    fun replaceBlock(blockId: String, replacement: DocumentBlock, value: TextFieldValue? = null) {
+        blocks = blocks.map { if (it.id == blockId) replacement else it }
+        fieldValues = fieldValues + (blockId to (value ?: TextFieldValue(buildEditorBlockText(replacement))))
+        markDirty()
+    }
+
+    fun updateTextFromIme(block: DocumentBlock, incoming: TextFieldValue) {
+        val previous = valueFor(block)
+        val change = findEditorTextChange(previous.text, incoming.text)
+        if (incoming.text.contains('\n')) {
+            val merged = if (previous.text == incoming.text) previous.annotatedString
+                else mergeEditorSpanStyles(previous.annotatedString, incoming.text, change)
+            val formatted = if (change.newEnd > change.start) {
+                applyTypingFormat(merged, change.start, change.newEnd, typingFormat)
+            } else merged
+            val split = splitEditorBlockOnEnter(block, formatted, incoming.selection.end)
+            val index = blocks.indexOfFirst { it.id == block.id }
+            if (index < 0) return
+            val newBlocks = blocks.toMutableList().apply {
+                removeAt(index)
+                addAll(index, split.blocks)
+            }
+            blocks = newBlocks
+            val newValues = fieldValues.toMutableMap().apply { remove(block.id) }
+            split.blocks.forEachIndexed { segmentIndex, segment ->
+                val cursor = if (segmentIndex == split.targetIndex) split.targetOffset else segment.text.length
+                newValues[segment.id] = TextFieldValue(
+                    buildEditorBlockText(segment),
+                    selection = TextRange(cursor)
+                )
+            }
+            fieldValues = newValues
+            activeBlockId = split.blocks[split.targetIndex].id
+            pendingFocus = activeBlockId to split.targetOffset
+            // Keep the active typing style across an inserted paragraph/list row.
+            markDirty()
+            return
+        }
+
+        val merged = if (previous.text == incoming.text) previous.annotatedString
+            else mergeEditorSpanStyles(previous.annotatedString, incoming.text, change)
+        val formatted = if (change.newEnd > change.start) {
+            applyTypingFormat(merged, change.start, change.newEnd, typingFormat)
+        } else merged
+        val nextValue = TextFieldValue(
+            formatted,
+            selection = TextRange(incoming.selection.start.coerceIn(0, formatted.length), incoming.selection.end.coerceIn(0, formatted.length)),
+            composition = incoming.composition?.let { TextRange(it.start.coerceIn(0, formatted.length), it.end.coerceIn(0, formatted.length)) }
+        )
+        updateBlockValue(block.id, nextValue, updateText = true)
+        activeBlockId = block.id
+        typingFormat = editorFormatAtSelection(formatted, nextValue.selection)
+        if (previous.text != incoming.text) markDirty()
     }
 
     fun toggleChecklistMode() {
-        val cursor = bodyValue.selection.end.coerceIn(0, bodyValue.text.length)
-        val lineStart = editorLineStartAt(bodyValue.text, cursor)
-        val isChecklist = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-            bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-        val replacement = if (isChecklist) "" else NOTE_CHECKBOX_EMPTY
-        val editStart = if (isChecklist) lineStart else lineStart
-        val editEnd = if (isChecklist) lineStart + NOTE_CHECKBOX_MARKER_LENGTH else lineStart
-        val annotated = replaceAnnotatedRange(bodyValue.annotatedString, editStart, editEnd, replacement)
-        val delta = replacement.length - (editEnd - editStart)
-        fun remap(offset: Int): Int = when {
-            offset < editStart -> offset
-            offset >= editEnd -> (offset + delta).coerceIn(0, annotated.length)
-            else -> (editStart + replacement.length).coerceIn(0, annotated.length)
+        val block = blocks.firstOrNull { it.id == activeBlockId } ?: return
+        val replacement = if (block.type == DocumentBlockType.CHECKLIST) {
+            block.copy(type = DocumentBlockType.PARAGRAPH, checked = false)
+        } else {
+            block.copy(type = DocumentBlockType.CHECKLIST, checked = false)
         }
-        val selection = TextRange(remap(bodyValue.selection.start), remap(bodyValue.selection.end))
-        setBodyValue(TextFieldValue(annotated, selection = selection), markAsDirty = true)
-        bodyFocusRequester.requestFocus()
+        replaceBlock(block.id, replacement)
+        requestActiveFocus()
+    }
+
+    fun toggleCheckbox(blockId: String) {
+        val block = blocks.firstOrNull { it.id == blockId } ?: return
+        val replacement = block.copy(checked = !block.checked)
+        val oldValue = valueFor(block)
+        replaceBlock(
+            blockId,
+            replacement,
+            TextFieldValue(buildEditorBlockText(replacement), selection = oldValue.selection)
+        )
     }
 
     fun styleSpan(formatName: String, enabled: Boolean, current: EditorTypingFormat): SpanStyle = when (formatName) {
@@ -2089,18 +2348,16 @@ private fun NoteEditorScreen(
     }
 
     fun toggleTextFormat(formatName: String) {
-        val selection = bodyValue.selection
+        val block = blocks.firstOrNull { it.id == activeBlockId } ?: return
+        val value = valueFor(block)
+        val selection = value.selection
         if (selection.min == selection.max) {
-            // With a caret only, this toggles the persistent input mode. The
-            // mode is consumed by every subsequent inserted range until toggled
-            // off, instead of formatting the character immediately before caret.
             typingFormat = toggleEditorTypingFormat(typingFormat, formatName)
-            bodyFocusRequester.requestFocus()
+            requestActiveFocus()
             return
         }
-
-        val currentAtStart = formatAt(bodyValue.annotatedString, selection.min)
-        val currentSelection = editorFormatAtSelection(bodyValue.annotatedString, selection)
+        val currentAtStart = formatAt(value.annotatedString, selection.min)
+        val currentSelection = editorFormatAtSelection(value.annotatedString, selection)
         val currentlyEnabled = when (formatName) {
             "bold" -> currentSelection.bold
             "italic" -> currentSelection.italic
@@ -2108,45 +2365,59 @@ private fun NoteEditorScreen(
             else -> currentSelection.strikethrough
         }
         val updated = buildAnnotatedString {
-            append(bodyValue.annotatedString)
+            append(value.annotatedString)
             addStyle(styleSpan(formatName, !currentlyEnabled, currentAtStart), selection.min, selection.max)
         }
-        val parsed = editorBlocksFromValue(updated, blocks)
-        blocks = parsed
-        val rendered = buildEditorBody(parsed, checkboxMarkerColor, checkedTextColor)
-        bodyValue = TextFieldValue(rendered, selection = selection)
-        // Keep the toggled mode active for text typed immediately after the
-        // selected range. A second press switches that mode back off.
+        val updatedBlock = block.copy(textStyles = storedStylesForEditorBlock(block, updated))
+        blocks = blocks.map { if (it.id == block.id) updatedBlock else it }
+        fieldValues = fieldValues + (block.id to TextFieldValue(updated, selection = selection))
         typingFormat = setEditorTypingFormat(currentAtStart, formatName, !currentlyEnabled)
-        bodyFocusRequester.requestFocus()
+        requestActiveFocus()
         markDirty()
     }
 
-    fun toggleCheckboxAtLine(lineStart: Int) {
-        bodyFocusRequester.requestFocus()
-        val oldMarker = bodyValue.text.substring(lineStart, (lineStart + NOTE_CHECKBOX_MARKER_LENGTH).coerceAtMost(bodyValue.text.length))
-        val replacement = when {
-            oldMarker.startsWith(NOTE_CHECKBOX_EMPTY.trimEnd()) -> NOTE_CHECKBOX_DONE.take(1)
-            oldMarker.startsWith(NOTE_CHECKBOX_DONE.trimEnd()) -> NOTE_CHECKBOX_EMPTY.take(1)
-            else -> return
+    fun applyTextColor(argb: Int?) {
+        val block = blocks.firstOrNull { it.id == activeBlockId } ?: return
+        val value = valueFor(block)
+        val selection = value.selection
+        if (selection.min == selection.max) {
+            typingFormat = typingFormat.copy(colorArgb = argb)
+            requestActiveFocus()
+            return
         }
-        val annotated = replaceAnnotatedRange(bodyValue.annotatedString, lineStart, lineStart + 1, replacement)
-        val cursor = (lineStart + NOTE_CHECKBOX_MARKER_LENGTH).coerceAtMost(annotated.length)
-        setBodyValue(TextFieldValue(annotated, selection = TextRange(cursor)), markAsDirty = true)
+        val updatedBlock = if (argb == null) {
+            block.copy(textStyles = removeTextColorFromStyles(block.textStyles, selection.min, selection.max))
+        } else {
+            val updated = buildAnnotatedString {
+                append(value.annotatedString)
+                addStyle(SpanStyle(color = Color(argb)), selection.min, selection.max)
+            }
+            block.copy(textStyles = storedStylesForEditorBlock(block, updated))
+        }
+        val updated = buildEditorBlockText(updatedBlock)
+        blocks = blocks.map { if (it.id == block.id) updatedBlock else it }
+        fieldValues = fieldValues + (block.id to TextFieldValue(updated, selection = selection))
+        typingFormat = typingFormat.copy(colorArgb = argb)
+        markDirty()
+        requestActiveFocus()
     }
 
     fun currentNote(): Note {
-        val meaningfulBlocks = blocks.filter { it.text.isNotBlank() }
-        val bodyBlocks = meaningfulBlocks.filter { it.type == DocumentBlockType.PARAGRAPH }
+        // Keep empty paragraphs and checklist rows: they are intentional structure,
+        // including blank lines at the end of a note. Empty notes are discarded by finishEditing.
+        val savedBlocks = blocks
+        val bodyBlocks = savedBlocks.filter { it.type == DocumentBlockType.PARAGRAPH }
         val legacyBody = bodyBlocks.joinToString("\n") { it.text }
         val legacyStyles = bodyBlocks.firstOrNull()?.textStyles.orEmpty()
-        val legacyChecklist = meaningfulBlocks.filter { it.type == DocumentBlockType.CHECKLIST }
+        val legacyChecklist = savedBlocks.filter { it.type == DocumentBlockType.CHECKLIST }
             .map { ChecklistItem(id = it.id, text = it.text, checked = it.checked) }
         return note.copy(
             title = title.trim(), body = legacyBody, textStyles = legacyStyles,
-            checklist = legacyChecklist, blocks = meaningfulBlocks, kind = NoteKind.NOTE,
+            checklist = legacyChecklist, blocks = savedBlocks, kind = NoteKind.NOTE,
             updatedAt = if (hasBeenEdited) editedAt else note.updatedAt,
-            colorArgb = noteColorArgb
+            colorArgb = noteColorArgb,
+            pinSalt = notePinSalt,
+            pinHash = notePinHash
         )
     }
 
@@ -2159,6 +2430,16 @@ private fun NoteEditorScreen(
                 if (result.isFailure) saveStatus = "Не удалось сохранить. Изменения остались в редакторе; попробуйте ещё раз."
             }
         }
+    }
+
+    LaunchedEffect(pendingFocus, blocks) {
+        val target = pendingFocus ?: return@LaunchedEffect
+        delay(32)
+        focusRequesters[target.first]?.requestFocus()
+        fieldValues[target.first]?.let { value ->
+            fieldValues = fieldValues + (target.first to value.copy(selection = TextRange(target.second.coerceIn(0, value.text.length))))
+        }
+        pendingFocus = null
     }
 
     LaunchedEffect(title, blocks, dirty, editRevision) {
@@ -2217,12 +2498,54 @@ private fun NoteEditorScreen(
     val dateLabel = remember(editedAt) {
         SimpleDateFormat("d MMMM HH:mm", Locale("ru")).format(Date(editedAt))
     }
-
-    val toolbarFormat = if (bodyValue.selection.min == bodyValue.selection.max) {
+    val activeBlock = blocks.firstOrNull { it.id == activeBlockId } ?: blocks.first()
+    val activeValue = valueFor(activeBlock)
+    val checklistMode = activeBlock.type == DocumentBlockType.CHECKLIST
+    val toolbarFormat = if (activeValue.selection.min == activeValue.selection.max) {
         typingFormat
     } else {
-        editorFormatAtSelection(bodyValue.annotatedString, bodyValue.selection)
+        editorFormatAtSelection(activeValue.annotatedString, activeValue.selection)
     }
+
+    if (showNotePinDialog) AlertDialog(
+        onDismissRequest = { showNotePinDialog = false; notePinFirst = ""; notePinSecond = "" },
+        title = { Text(if (notePinHash == null) "Защитить заметку PIN-кодом" else "Изменить PIN заметки") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("PIN состоит только из 4–10 цифр. Он не шифрует заметку, а ограничивает её открытие.")
+                OutlinedTextField(value = notePinFirst, onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinFirst = it },
+                    label = { Text("Новый PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                OutlinedTextField(value = notePinSecond, onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinSecond = it },
+                    label = { Text("Повторите PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                if (notePinDialogError != null) Text(notePinDialogError!!, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (!PinCode.validate(notePinFirst)) notePinDialogError = "PIN должен содержать от 4 до 10 цифр."
+                else if (notePinFirst != notePinSecond) notePinDialogError = "PIN-коды не совпадают."
+                else {
+                    val verifier = PinCode.create(notePinFirst)
+                    notePinSalt = verifier.saltHex
+                    notePinHash = verifier.hashHex
+                    notePinFirst = ""; notePinSecond = ""
+                    showNotePinDialog = false
+                    markDirty()
+                }
+            }) { Text("Сохранить") }
+        },
+        dismissButton = {
+            Row {
+                if (notePinHash != null) TextButton(onClick = {
+                    notePinSalt = null; notePinHash = null; notePinFirst = ""; notePinSecond = ""
+                    showNotePinDialog = false; markDirty()
+                }) { Text("Снять PIN") }
+                TextButton(onClick = { showNotePinDialog = false; notePinFirst = ""; notePinSecond = "" }) { Text("Отмена") }
+            }
+        }
+    )
 
     Scaffold(
         bottomBar = {
@@ -2236,271 +2559,148 @@ private fun NoteEditorScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Start
                 ) {
-                    IconButton(
-                        onClick = { toggleTextFormat("bold") },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (toolbarFormat.bold) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    ) {
-                        Text("B", color = if (toolbarFormat.bold) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    IconButton(onClick = { toggleTextFormat("bold") }, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (toolbarFormat.bold) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+                        Text("B", color = if (toolbarFormat.bold) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     }
-                    IconButton(
-                        onClick = { toggleTextFormat("italic") },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (toolbarFormat.italic) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    ) {
-                        Text("I", color = if (toolbarFormat.italic) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp)
+                    IconButton(onClick = { toggleTextFormat("italic") }, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (toolbarFormat.italic) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+                        Text("I", color = if (toolbarFormat.italic) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp)
                     }
-                    IconButton(
-                        onClick = { toggleTextFormat("strike") },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    ) {
-                        Text("S", color = if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            textDecoration = TextDecoration.LineThrough, fontSize = 17.sp)
+                    IconButton(onClick = { toggleTextFormat("strike") }, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+                        Text("S", color = if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, textDecoration = TextDecoration.LineThrough, fontSize = 17.sp)
                     }
-                    IconButton(
-                        onClick = { toggleTextFormat("underline") },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (toolbarFormat.underline) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    ) {
-                        Text("U", color = if (toolbarFormat.underline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            textDecoration = TextDecoration.Underline, fontSize = 17.sp)
+                    IconButton(onClick = { toggleTextFormat("underline") }, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (toolbarFormat.underline) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+                        Text("U", color = if (toolbarFormat.underline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface, textDecoration = TextDecoration.Underline, fontSize = 17.sp)
                     }
-                    IconButton(
-                        onClick = ::toggleChecklistMode,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (checklistMode) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                    ) {
-                        Icon(
-                            Icons.Default.CheckBoxOutlineBlank,
-                            contentDescription = "Переключить строку чек-листа",
-                            tint = if (checklistMode) MaterialTheme.colorScheme.onPrimaryContainer
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    IconButton(onClick = ::toggleChecklistMode, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(if (checklistMode) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)) {
+                        Icon(Icons.Default.CheckBoxOutlineBlank, contentDescription = "Переключить строку чек-листа", tint = if (checklistMode) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    listOf(0xFFE57373, 0xFFFFB74D, 0xFFFFD54F, 0xFF81C784, 0xFF64B5F6, 0xFF9575CD, 0xFF90A4AE).forEach { argb ->
-                        Box(
-                            Modifier.size(25.dp).padding(4.dp).clip(RoundedCornerShape(50))
-                                .background(Color(argb.toInt()))
-                                .border(if (noteColorArgb == argb.toInt()) 2.dp else 0.dp, MaterialTheme.colorScheme.onSurfaceVariant, RoundedCornerShape(50))
-                                .clickable { noteColorArgb = if (noteColorArgb == argb.toInt()) null else argb.toInt(); markDirty() }
-                        )
+                    Box {
+                        IconButton(onClick = { showColorMenu = true }) {
+                            Text("●", color = noteColorArgb?.let { Color(it) } ?: MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 23.sp)
+                        }
+                        DropdownMenu(expanded = showColorMenu, onDismissRequest = { showColorMenu = false }) {
+                            Text("Цвет заметки", modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
+                            Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                listOf(0xFFE57373, 0xFFFFB74D, 0xFFFFD54F, 0xFF81C784, 0xFF64B5F6, 0xFF9575CD, 0xFF90A4AE).forEach { value ->
+                                    val selected = noteColorArgb == value.toInt()
+                                    Box(
+                                        Modifier.size(25.dp).clip(RoundedCornerShape(50)).background(Color(value.toInt()))
+                                            .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, RoundedCornerShape(50)) else Modifier)
+                                            .clickable { noteColorArgb = value.toInt(); markDirty(); showColorMenu = false }
+                                    )
+                                }
+                            }
+                            TextButton(onClick = { noteColorArgb = null; markDirty(); showColorMenu = false }, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                Text("Без цвета")
+                            }
+                        }
                     }
-                    IconButton(onClick = ::copyWholeNote) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Копировать всю заметку")
+                    Box {
+                        IconButton(onClick = { showTextColorMenu = true }) {
+                            Text("A", color = toolbarFormat.colorArgb?.let { Color(it) } ?: MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
+                        }
+                        DropdownMenu(expanded = showTextColorMenu, onDismissRequest = { showTextColorMenu = false }) {
+                            Text("Цвет текста", modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
+                            Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                listOf(0xFFD32F2F, 0xFFEF6C00, 0xFFF9A825, 0xFF2E7D32, 0xFF1565C0, 0xFF6A1B9A, 0xFF616161).forEach { value ->
+                                    val selected = toolbarFormat.colorArgb == value.toInt()
+                                    Box(
+                                        Modifier.size(25.dp).clip(RoundedCornerShape(50)).background(Color(value.toInt()))
+                                            .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, RoundedCornerShape(50)) else Modifier)
+                                            .clickable { applyTextColor(value.toInt()); showTextColorMenu = false }
+                                    )
+                                }
+                            }
+                            TextButton(onClick = { applyTextColor(null); showTextColorMenu = false }, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                Text("Обычный цвет")
+                            }
+                        }
                     }
+                    IconButton(onClick = { showNotePinDialog = true; notePinFirst = ""; notePinSecond = ""; notePinDialogError = null }) {
+                        Icon(Icons.Default.Lock, contentDescription = "PIN-код заметки")
+                    }
+                    IconButton(onClick = ::copyWholeNote) { Icon(Icons.Default.ContentCopy, contentDescription = "Копировать всю заметку") }
                 }
             }
         }
     ) { padding ->
         Column(
-            Modifier.fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 10.dp)
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
             BasicTextField(
                 value = title,
                 onValueChange = { title = it; markDirty() },
                 singleLine = true,
-                textStyle = MaterialTheme.typography.headlineMedium.copy(
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontSize = 30.sp,
-                    fontWeight = FontWeight.Normal,
-                    lineHeight = 38.sp
-                ),
+                textStyle = MaterialTheme.typography.headlineMedium.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 30.sp, fontWeight = FontWeight.Normal, lineHeight = 38.sp),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (title.isEmpty()) Text(
-                            "Заголовок",
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .65f),
-                                fontSize = 30.sp,
-                                fontWeight = FontWeight.Normal
-                            )
-                        )
-                        inner()
-                    }
-                }
+                decorationBox = { inner -> Box {
+                    if (title.isEmpty()) Text("Заголовок", style = MaterialTheme.typography.headlineMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .65f), fontSize = 30.sp, fontWeight = FontWeight.Normal))
+                    inner()
+                } }
             )
-
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    dateLabel,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "  |  ${russianCharacterCount(characterCount)}",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+            Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(dateLabel, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                Text("  |  ${russianCharacterCount(characterCount)}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
 
-            Box(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp)
-                    .clickable(
-                        interactionSource = bodyAreaInteractionSource,
-                        indication = null
-                    ) {
-                        bodyFocusRequester.requestFocus()
-                        val end = bodyValue.text.length
-                        bodyValue = bodyValue.copy(selection = TextRange(end))
-                        val lineStart = editorLineStartAt(bodyValue.text, end)
-                        checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-                            bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-                        typingFormat = editorFormatAtSelection(bodyValue.annotatedString, TextRange(end))
-                    }
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                BasicTextField(
-                    value = bodyValue,
-                    onValueChange = { rawNext ->
-                        val deletionNormalized = normalizeChecklistMarkerDeletion(bodyValue.text, rawNext)
-                        val next = normalizeEmptyChecklistEnter(bodyValue.text, deletionNormalized)
-                        if (next.text == bodyValue.text) {
-                            // IME dismissal can send the same characters with styles stripped.
-                            // Rebuild paragraph/marker styles from the canonical block model.
-                            val parsedBlocks = editorBlocksFromValue(bodyValue.annotatedString, blocks)
-                            blocks = parsedBlocks
-                            bodyValue = restoreEditorTextFieldValue(
-                                parsedBlocks, next, checkboxMarkerColor, checkedTextColor
-                            )
-                            val cursor = next.selection.end.coerceIn(0, bodyValue.text.length)
-                            val lineStart = editorLineStartAt(bodyValue.text, cursor)
-                            checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-                                bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-                            typingFormat = editorFormatAtSelection(bodyValue.annotatedString, next.selection)
-                        } else {
-                            val change = findEditorTextChange(bodyValue.text, next.text)
-                            // Preserve styles on unchanged text even when the IME
-                            // returns a plain AnnotatedString with old spans stripped.
-                            // Then style the entire newly inserted range with the
-                            // persistent B/I/U/S input mode.
-                            val preservedStyles = mergeEditorSpanStyles(
-                                bodyValue.annotatedString,
-                                next.text,
-                                change
-                            )
-                            val formatted = applyTypingFormat(
-                                preservedStyles,
-                                change.start,
-                                change.newEnd,
-                                typingFormat
-                            )
-                            val (withChecklistPrefixes, insertedPositions) =
-                                if (checklistMode) addChecklistPrefixesToNewLines(formatted, change.start, change.newEnd)
-                                else formatted to emptyList()
-                            fun mapOffset(offset: Int): Int =
-                                mapEditorCaretOffsetAfterChecklistPrefixes(offset, insertedPositions)
-                            val mappedSelection = TextRange(
-                                mapOffset(next.selection.start).coerceIn(0, withChecklistPrefixes.length),
-                                mapOffset(next.selection.end).coerceIn(0, withChecklistPrefixes.length)
-                            )
-                            val insertedLineBreak = next.text.count { it == '\n' } > bodyValue.text.count { it == '\n' }
-                            val markerWasNormalized = next.text != rawNext.text
-                            val mappedComposition = if (insertedLineBreak || insertedPositions.isNotEmpty() || markerWasNormalized) {
-                                // Structural edits must not retain a composing range into a marker
-                                // token that has just been inserted or atomically removed.
-                                null
-                            } else {
-                                next.composition?.let { composition ->
-                                    TextRange(
-                                        mapOffset(composition.start).coerceIn(0, withChecklistPrefixes.length),
-                                        mapOffset(composition.end).coerceIn(0, withChecklistPrefixes.length)
-                                    )
-                                }
-                            }
-                            val parsedBlocks = editorBlocksFromValue(withChecklistPrefixes, blocks)
-                            blocks = parsedBlocks
-                            val renderedBody = buildEditorBody(parsedBlocks, checkboxMarkerColor, checkedTextColor)
-                            bodyValue = TextFieldValue(renderedBody, selection = mappedSelection, composition = mappedComposition)
-                            val lineStart = editorLineStartAt(renderedBody.text, mappedSelection.end)
-                            checklistMode = renderedBody.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
-                                renderedBody.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
-                            markDirty()
+                blocks.forEach { block ->
+                    key(block.id) {
+                        val requester = remember(block.id) { FocusRequester() }
+                        DisposableEffect(block.id) {
+                            focusRequesters[block.id] = requester
+                            onDispose { focusRequesters.remove(block.id) }
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                        .focusRequester(bodyFocusRequester)
-                        .onFocusChanged { state ->
-                            if (state.isFocused && bodyValue.text.isEmpty()) checklistMode = false
-                            if (!state.isFocused) {
-                                // Hiding the IME or moving focus can cause a final value
-                                // callback that omits custom paragraph and marker styles.
-                                val parsedBlocks = editorBlocksFromValue(bodyValue.annotatedString, blocks)
-                                blocks = parsedBlocks
-                                bodyValue = restoreEditorTextFieldValue(
-                                    parsedBlocks,
-                                    bodyValue.copy(composition = null),
-                                    checkboxMarkerColor,
-                                    checkedTextColor
+                        val value = valueFor(block)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                            if (block.type == DocumentBlockType.CHECKLIST) {
+                                CompactChecklistCheckbox(
+                                    checked = block.checked,
+                                    onCheckedChange = { toggleCheckbox(block.id) },
+                                    modifier = Modifier.padding(end = 8.dp, top = 0.dp)
                                 )
                             }
-                        },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontSize = 18.sp,
-                        lineHeight = 24.sp
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    onTextLayout = { bodyTextLayout = it },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
-                    decorationBox = { inner -> inner() }
-                )
-
-                // Render the same rounded 19dp checkbox used by the previous editor version.
-                // The marker text reserves its column but is transparent, allowing full text selection.
-                val checklistLineStarts = remember(bodyValue.text) {
-                    checklistMarkerLineStarts(bodyValue.text)
-                }
-                val layout = bodyTextLayout
-                val density = androidx.compose.ui.platform.LocalDensity.current
-                // Keep drawing existing checkboxes from the last completed layout while
-                // Compose measures the new text. Clearing/hiding all overlays on each key
-                // press caused visible checkbox flicker. New rows appear as soon as the
-                // corresponding onTextLayout callback arrives. Geometry is read only from
-                // offsets belonging to that retained layout; current checked state and
-                // click targets are resolved against the newest block list by row order.
-                if (layout != null) {
-                    val layoutMarkers = checklistMarkerLineStarts(layout.layoutInput.text.text)
-                    val visibleCount = minOf(layoutMarkers.size, checklistLineStarts.size)
-                    for (markerIndex in 0 until visibleCount) {
-                        val layoutLineStart = layoutMarkers[markerIndex].first
-                        val currentMarker = checklistLineStarts[markerIndex]
-                        if (layoutLineStart in 0 until layout.layoutInput.text.length) {
-                            val cursorRect = layout.getCursorRect(layoutLineStart)
-                            val offsetX = 0.dp
-                            val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
-                            CompactChecklistCheckbox(
-                                checked = currentMarker.second,
-                                onCheckedChange = { toggleCheckboxAtLine(currentMarker.first) },
-                                modifier = Modifier.offset(x = offsetX, y = offsetY)
+                            BasicTextField(
+                                value = value,
+                                onValueChange = { updateTextFromIme(block, it) },
+                                modifier = Modifier.weight(1f).fillMaxWidth()
+                                    .focusRequester(requester)
+                                    .onPreviewKeyEvent { event ->
+                                        event.type == KeyEventType.KeyDown &&
+                                            event.key == Key.Backspace &&
+                                            value.selection.start == 0 && value.selection.end == 0 &&
+                                            mergeWithPreviousBlock(block)
+                                    }
+                                    .onFocusChanged { state ->
+                                        if (state.isFocused) activeBlockId = block.id
+                                    },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                    color = if (block.checked) checkedTextColor else MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 18.sp,
+                                    lineHeight = 24.sp
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
+                                decorationBox = { inner ->
+                                    Box(Modifier.fillMaxWidth()) {
+                                        if (value.text.isEmpty() && block.type == DocumentBlockType.PARAGRAPH && blocks.size == 1) {
+                                            Text("Текст заметки", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 24.sp))
+                                        }
+                                        inner()
+                                    }
+                                }
                             )
                         }
                     }
                 }
             }
-
             Spacer(Modifier.height(24.dp))
             if (saveStatus.startsWith("Не удалось")) {
-                Text(
-                    saveStatus,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(start = 4.dp)
-                )
+                Text(saveStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(start = 4.dp))
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -2794,6 +2994,80 @@ private fun ContactsScreen(
         }
         }
     }
+}
+
+@Composable
+private fun StoragePinSettings() {
+    val context = LocalContext.current
+    var verifier by remember { mutableStateOf(AppPreferences.storagePinVerifier(context)) }
+    var showDialog by remember { mutableStateOf(false) }
+    var oldPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var repeatPin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    TextButton(onClick = {
+        oldPin = ""; newPin = ""; repeatPin = ""; error = null; showDialog = true
+    }) {
+        Text(if (verifier == null) "Установить PIN хранилища" else "Изменить или отключить PIN хранилища")
+    }
+    Text(
+        if (verifier == null) "Защищает обычные разделы: контакты, файлы и фотографии. Секретное хранилище не затрагивается."
+        else "PIN запрашивается при входе в обычные разделы. Секретное хранилище им не затрагивается.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    if (showDialog) AlertDialog(
+        onDismissRequest = { showDialog = false },
+        title = { Text(if (verifier == null) "Установить PIN" else "Настроить PIN хранилища") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (verifier != null) OutlinedTextField(
+                    value = oldPin,
+                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) oldPin = it },
+                    label = { Text("Старый PIN") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+                OutlinedTextField(
+                    value = newPin,
+                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) newPin = it },
+                    label = { Text("Новый PIN (4–10 цифр; пусто — отключить)") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+                if (newPin.isNotEmpty()) OutlinedTextField(
+                    value = repeatPin,
+                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) repeatPin = it },
+                    label = { Text("Повторите новый PIN") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+                if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val current = verifier
+                if (current != null && !PinCode.verify(oldPin, current.saltHex, current.hashHex)) {
+                    error = "Старый PIN введён неверно."
+                    oldPin = ""
+                } else if (newPin.isEmpty()) {
+                    AppPreferences.setStoragePin(context, null)
+                    verifier = null
+                    showDialog = false
+                } else if (!PinCode.validate(newPin)) error = "PIN должен содержать от 4 до 10 цифр."
+                else if (newPin != repeatPin) error = "PIN-коды не совпадают."
+                else {
+                    val created = PinCode.create(newPin)
+                    AppPreferences.setStoragePin(context, created)
+                    verifier = created
+                    showDialog = false
+                }
+            }) { Text("Сохранить") }
+        },
+        dismissButton = { TextButton(onClick = { showDialog = false }) { Text("Отмена") } }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -3378,6 +3652,7 @@ private fun SettingsScreen(
             }
             Spacer(Modifier.height(26.dp))
             Text("Безопасность", style = MaterialTheme.typography.titleMedium)
+            StoragePinSettings()
             Spacer(Modifier.height(8.dp))
             if (!hiddenVaultConfigured) {
                 SettingRow(
@@ -3610,9 +3885,70 @@ private fun selectedDocumentUris(data: Intent?): List<Uri> {
     return selected.distinctBy { it.toString() }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FileVaultScreen(
+    activity: MainActivity,
+    crypto: Crypto,
+    onBack: () -> Unit,
+    onLock: () -> Unit,
+    onOpenCamera: () -> Unit,
+    storageDirectoryName: String = "file_vault",
+    initialTab: Int = 0,
+    mainCrypto: Crypto? = null
+) {
+    if (!requiresMainStoragePin(storageDirectoryName)) {
+        FileVaultScreenContent(activity, crypto, onBack, onLock, onOpenCamera, storageDirectoryName, initialTab, mainCrypto)
+    } else {
+        MainStoragePinGate(onBack = onBack) {
+            FileVaultScreenContent(activity, crypto, onBack, onLock, onOpenCamera, storageDirectoryName, initialTab, mainCrypto)
+        }
+    }
+}
+
+@Composable
+private fun MainStoragePinGate(onBack: () -> Unit, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val verifier = remember { AppPreferences.storagePinVerifier(context) }
+    var unlocked by remember { mutableStateOf(verifier == null) }
+    var pin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    if (unlocked) {
+        content()
+    } else {
+        BackHandler { onBack() }
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("PIN хранилища") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Введите PIN для доступа к контактам, файлам и фотографиям.")
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { value -> if (value.length <= 10 && value.all { c -> c in '0'..'9' }) pin = value },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        label = { Text("PIN") }
+                    )
+                    if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val saved = verifier
+                    if (saved != null && PinCode.verify(pin, saved.saltHex, saved.hashHex)) unlocked = true
+                    else error = "Неверный PIN."
+                    pin = ""
+                }) { Text("Продолжить") }
+            },
+            dismissButton = { TextButton(onClick = onBack) { Text("Назад") } }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FileVaultScreenContent(
     activity: MainActivity,
     crypto: Crypto,
     onBack: () -> Unit,
@@ -3634,6 +3970,9 @@ private fun FileVaultScreen(
     var files by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
     var showAddSourceDialog by remember { mutableStateOf(false) }
     var showMainVaultPicker by remember { mutableStateOf(false) }
+    var showMainVaultPinDialog by remember { mutableStateOf(false) }
+    var mainVaultPinInput by remember { mutableStateOf("") }
+    var mainVaultPinError by remember { mutableStateOf<String?>(null) }
     var mainVaultFiles by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
     var selectedMainVaultIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var playingFileId by remember { mutableStateOf<String?>(null) }
@@ -3920,11 +4259,17 @@ private fun FileVaultScreen(
                         importLauncher.launch(intent)
                     }) { Text("Из памяти устройства") }
                     TextButton(onClick = {
-                        showAddSourceDialog = false
                         val source = mainRepository
                         if (source == null) {
                             message = "Обычное хранилище сейчас недоступно."
+                            showAddSourceDialog = false
+                        } else if (AppPreferences.storagePinVerifier(context) != null) {
+                            showAddSourceDialog = false
+                            mainVaultPinInput = ""
+                            mainVaultPinError = null
+                            showMainVaultPinDialog = true
                         } else {
+                            showAddSourceDialog = false
                             busy = true
                             scope.launch {
                                 mainVaultFiles = withContext(Dispatchers.IO) { source.loadAll() }
@@ -3940,6 +4285,47 @@ private fun FileVaultScreen(
             dismissButton = { TextButton(onClick = { showAddSourceDialog = false }) { Text("Отмена") } }
         )
     }
+
+    if (showMainVaultPinDialog) AlertDialog(
+        onDismissRequest = { showMainVaultPinDialog = false; mainVaultPinInput = "" },
+        title = { Text("PIN обычного хранилища") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Для выбора файлов из обычного хранилища введите его PIN.")
+                OutlinedTextField(
+                    value = mainVaultPinInput,
+                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) mainVaultPinInput = it },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    label = { Text("PIN") }
+                )
+                if (mainVaultPinError != null) Text(mainVaultPinError!!, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val verifier = AppPreferences.storagePinVerifier(context)
+                if (verifier != null && PinCode.verify(mainVaultPinInput, verifier.saltHex, verifier.hashHex)) {
+                    showMainVaultPinDialog = false
+                    mainVaultPinInput = ""
+                    busy = true
+                    scope.launch {
+                        val source = mainRepository
+                        if (source != null) mainVaultFiles = withContext(Dispatchers.IO) { source.loadAll() }
+                        selectedMainVaultIds = emptySet()
+                        showMainVaultPicker = source != null
+                        if (source == null) message = "Обычное хранилище сейчас недоступно."
+                        busy = false
+                    }
+                } else {
+                    mainVaultPinInput = ""
+                    mainVaultPinError = "Неверный PIN."
+                }
+            }) { Text("Продолжить") }
+        },
+        dismissButton = { TextButton(onClick = { showMainVaultPinDialog = false; mainVaultPinInput = "" }) { Text("Отмена") } }
+    )
 
     if (showMainVaultPicker) {
         AlertDialog(

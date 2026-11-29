@@ -31,7 +31,8 @@ data class NoteTextStyle(
     val bold: Boolean = false,
     val italic: Boolean = false,
     val underline: Boolean = false,
-    val strikethrough: Boolean = false
+    val strikethrough: Boolean = false,
+    val colorArgb: Int? = null
 )
 
 data class Note(
@@ -45,7 +46,9 @@ data class Note(
     val updatedAt: Long = System.currentTimeMillis(),
     
     val sortOrder: Long = Long.MAX_VALUE,
-    val colorArgb: Int? = null
+    val colorArgb: Int? = null,
+    val pinSalt: String? = null,
+    val pinHash: String? = null
 )
 
 
@@ -136,7 +139,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                                     style.optBoolean("bold"),
                                     style.optBoolean("italic"),
                                     style.optBoolean("underline"),
-                                    style.optBoolean("strikethrough")
+                                    style.optBoolean("strikethrough"),
+                                    if (style.has("colorArgb") && !style.isNull("colorArgb")) style.optInt("colorArgb") else null
                                 ))
                             }
                         }
@@ -157,7 +161,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                                             style.optBoolean("bold"),
                                             style.optBoolean("italic"),
                                             style.optBoolean("underline"),
-                                            style.optBoolean("strikethrough")
+                                            style.optBoolean("strikethrough"),
+                                            if (style.has("colorArgb") && !style.isNull("colorArgb")) style.optInt("colorArgb") else null
                                         )
                                     )
                                 }
@@ -181,7 +186,9 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                         kind = kind,
                         updatedAt = updatedAt,
                         sortOrder = json.optLong("sortOrder", Long.MAX_VALUE),
-                        colorArgb = if (json.has("colorArgb") && !json.isNull("colorArgb")) json.optInt("colorArgb") else null
+                        colorArgb = if (json.has("colorArgb") && !json.isNull("colorArgb")) json.optInt("colorArgb") else null,
+                        pinSalt = json.optString("pinSalt").takeIf { it.isNotBlank() },
+                        pinHash = json.optString("pinHash").takeIf { it.isNotBlank() }
                     ).also { note ->
                         
                         if (legacyRecord || blocksJson == null) runCatching { writeNote(note, file) }
@@ -239,7 +246,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
             note.textStyles.forEach { style ->
                 put(JSONObject().put("start", style.start).put("end", style.end)
                     .put("bold", style.bold).put("italic", style.italic)
-                    .put("underline", style.underline).put("strikethrough", style.strikethrough))
+                    .put("underline", style.underline).put("strikethrough", style.strikethrough)
+                    .put("colorArgb", style.colorArgb))
             }
         }
         val blocksJson = JSONArray().apply {
@@ -250,6 +258,7 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                             JSONObject().put("start", style.start).put("end", style.end)
                                 .put("bold", style.bold).put("italic", style.italic)
                                 .put("underline", style.underline).put("strikethrough", style.strikethrough)
+                                .put("colorArgb", style.colorArgb)
                         )
                     }
                 }
@@ -268,6 +277,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
             .put("updatedAt", note.updatedAt)
             .put("sortOrder", note.sortOrder)
             .put("colorArgb", note.colorArgb)
+            .put("pinSalt", note.pinSalt)
+            .put("pinHash", note.pinHash)
         val encrypted = crypto.encrypt(json.toString(), Crypto.contextAad("note-record", note.id))
         try {
             AtomicFileIO.writeBytes(target, encrypted)

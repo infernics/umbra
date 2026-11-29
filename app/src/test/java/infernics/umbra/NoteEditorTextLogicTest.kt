@@ -15,12 +15,12 @@ import org.junit.Test
 
 class NoteEditorTextLogicTest {
     @Test
-    fun checkboxMarkerReservesSpaceAfterVisualCheckbox() {
-        assertEquals(4, NOTE_CHECKBOX_MARKER_LENGTH)
+    fun checkboxMarkerIsZeroWidthAndIndentReservesCheckboxColumn() {
+        assertEquals(1, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_DONE.length)
-        assertEquals("\u2003\u2003\u2003", NOTE_CHECKBOX_EMPTY.substring(1))
-        assertEquals(NOTE_CHECKBOX_EMPTY.substring(1), NOTE_CHECKBOX_DONE.substring(1))
+        assertEquals("\u200B", NOTE_CHECKBOX_EMPTY)
+        assertEquals("\u200C", NOTE_CHECKBOX_DONE)
         assertFalse(NOTE_CHECKBOX_EMPTY.startsWith("☐"))
         assertFalse(NOTE_CHECKBOX_DONE.startsWith("☑"))
     }
@@ -201,7 +201,7 @@ class NoteEditorTextLogicTest {
         assertEquals(canonical.text, restored.text)
         assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 24.sp })
         assertTrue(restored.annotatedString.paragraphStyles.any {
-            it.item.textIndent?.firstLine == 0.sp && it.item.textIndent?.restLine == 54.sp
+            it.item.textIndent?.firstLine == 54.sp && it.item.textIndent?.restLine == 54.sp
         })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {
@@ -352,6 +352,74 @@ class NoteEditorTextLogicTest {
         })
         assertFalse(styles.any { it.start < 3 && it.end > 2 && it.bold })
         assertTrue(styles.any { it.start == 3 && it.end == 5 && it.bold })
+    }
+
+    @Test
+    fun textColorSurvivesEditorBlockRoundTrip() {
+        val selectedColor = 0xFF1565C0.toInt()
+        val original = listOf(
+            DocumentBlock(text = "Цветной текст", textStyles = listOf(NoteTextStyle(0, 7, colorArgb = selectedColor)))
+        )
+        val rendered = buildEditorBody(original, Color.Blue, Color.Gray)
+        val parsed = editorBlocksFromValue(rendered, original)
+        assertEquals(selectedColor, parsed.single().textStyles.single().colorArgb)
+    }
+
+    @Test
+    fun blockBasedChecklistKeepsWrappedTextInsideItsOwnField() {
+        val row = DocumentBlock(type = DocumentBlockType.CHECKLIST, text = "Очень длинная строка для переноса на несколько экранных строк")
+        val split = splitEditorBlockOnEnter(row, AnnotatedString(row.text + "\n"), row.text.length + 1)
+
+        assertEquals(2, split.blocks.size)
+        assertEquals(DocumentBlockType.CHECKLIST, split.blocks[0].type)
+        assertEquals(row.text, split.blocks[0].text)
+        assertEquals(DocumentBlockType.CHECKLIST, split.blocks[1].type)
+        assertEquals("", split.blocks[1].text)
+        assertEquals(1, split.targetIndex)
+        assertEquals(0, split.targetOffset)
+        // The text model contains only the text; there is no invisible checkbox token
+        // or indentation character for the layout engine to wrap onto another line.
+        assertFalse(split.blocks.any { it.text.startsWith(NOTE_CHECKBOX_EMPTY) || it.text.startsWith(NOTE_CHECKBOX_DONE) })
+    }
+
+    @Test
+    fun pressingEnterOnAnEmptyChecklistItemReturnsToPlainParagraph() {
+        val empty = DocumentBlock(type = DocumentBlockType.CHECKLIST)
+        val split = splitEditorBlockOnEnter(empty, AnnotatedString("\n"), 1)
+
+        assertEquals(1, split.blocks.size)
+        assertEquals(DocumentBlockType.PARAGRAPH, split.blocks.single().type)
+        assertEquals("", split.blocks.single().text)
+    }
+
+    @Test
+    fun splitChecklistPreservesTextColorAndFormattingOnBothSides() {
+        val blue = 0xFF1565C0.toInt()
+        val source = AnnotatedString.Builder().apply {
+            append("красный/синий")
+            addStyle(SpanStyle(color = Color(blue), fontWeight = FontWeight.Bold), 8, 13)
+            append("\nпосле Enter")
+        }.toAnnotatedString()
+        val block = DocumentBlock(type = DocumentBlockType.CHECKLIST, text = "красный/синий\nпосле Enter")
+        val split = splitEditorBlockOnEnter(block, source, source.length)
+
+        assertEquals("красный/синий", split.blocks[0].text)
+        assertEquals("после Enter", split.blocks[1].text)
+        assertTrue(split.blocks[0].textStyles.any { it.colorArgb == blue && it.bold })
+        assertEquals(1, split.targetIndex)
+        assertEquals("после Enter".length, split.targetOffset)
+    }
+
+    @Test
+    fun clearingTextColorPreservesOtherFormatting() {
+        val blue = 0xFF1565C0.toInt()
+        val styles = listOf(NoteTextStyle(0, 10, bold = true, colorArgb = blue))
+        val cleared = removeTextColorFromStyles(styles, 3, 7)
+
+        assertEquals(3, cleared.size)
+        assertTrue(cleared.any { it.start == 0 && it.end == 3 && it.bold && it.colorArgb == blue })
+        assertTrue(cleared.any { it.start == 3 && it.end == 7 && it.bold && it.colorArgb == null })
+        assertTrue(cleared.any { it.start == 7 && it.end == 10 && it.bold && it.colorArgb == blue })
     }
 
 }

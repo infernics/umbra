@@ -28,6 +28,8 @@ object AppPreferences {
     private const val KEY_AUTO_LOCK_MINUTES = "auto_lock_minutes"
     private const val KEY_INITIAL_BIOMETRIC_OFFER_PENDING = "initial_biometric_offer_pending"
     private const val KEY_HIDE_NOTE_PREVIEWS = "hide_note_previews"
+    private const val KEY_STORAGE_PIN_SALT = "storage_pin_salt"
+    private const val KEY_STORAGE_PIN_HASH = "storage_pin_hash"
 
     internal fun getThemeMode(context: Context): AppThemeMode {
         val prefs = preferences(context)
@@ -122,6 +124,24 @@ object AppPreferences {
 
     fun setNotePreviewsHidden(context: Context, hidden: Boolean) {
         preferences(context).edit().putBoolean(KEY_HIDE_NOTE_PREVIEWS, hidden).apply()
+    }
+
+    internal fun storagePinVerifier(context: Context): PinCode.Verifier? {
+        val prefs = preferences(context)
+        val salt = prefs.getString(KEY_STORAGE_PIN_SALT, null)
+        val hash = prefs.getString(KEY_STORAGE_PIN_HASH, null)
+        return pinVerifierFromStoredValues(salt, hash)
+    }
+
+    internal fun setStoragePin(context: Context, verifier: PinCode.Verifier?) {
+        val editor = preferences(context).edit()
+        if (verifier == null) {
+            editor.remove(KEY_STORAGE_PIN_SALT).remove(KEY_STORAGE_PIN_HASH)
+        } else {
+            editor.putString(KEY_STORAGE_PIN_SALT, verifier.saltHex)
+                .putString(KEY_STORAGE_PIN_HASH, verifier.hashHex)
+        }
+        check(editor.commit()) { "Не удалось сохранить PIN хранилища." }
     }
 
     fun reset(context: Context) {
