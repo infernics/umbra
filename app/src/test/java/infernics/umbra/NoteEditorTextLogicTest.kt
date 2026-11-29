@@ -94,18 +94,22 @@ class NoteEditorTextLogicTest {
     }
 
     @Test
-    fun pressingEnterTwiceCreatesThreeChecklistRowsWithoutDuplicateMarkers() {
+    fun pressingEnterTwiceWithTextInSecondRowCreatesThreeChecklistRowsWithoutDuplicateMarkers() {
         val firstRow = NOTE_CHECKBOX_EMPTY + "Первый"
         val afterFirstEnter = firstRow + "\n"
         val (withSecondRow, firstPositions) = addChecklistPrefixesToNewLines(
             AnnotatedString(afterFirstEnter), firstRow.length, afterFirstEnter.length
         )
-        val afterSecondEnter = withSecondRow.text + "\n"
+        val secondRowWithText = withSecondRow.text + "Второй"
+        val afterSecondEnter = secondRowWithText + "\n"
         val (withThirdRow, secondPositions) = addChecklistPrefixesToNewLines(
-            AnnotatedString(afterSecondEnter), withSecondRow.text.length, afterSecondEnter.length
+            AnnotatedString(afterSecondEnter), secondRowWithText.length, afterSecondEnter.length
         )
 
-        assertEquals(firstRow + "\n" + NOTE_CHECKBOX_EMPTY + "\n" + NOTE_CHECKBOX_EMPTY, withThirdRow.text)
+        assertEquals(
+            firstRow + "\n" + NOTE_CHECKBOX_EMPTY + "Второй\n" + NOTE_CHECKBOX_EMPTY,
+            withThirdRow.text
+        )
         assertEquals(1, firstPositions.size)
         assertEquals(1, secondPositions.size)
         val blocks = editorBlocksFromValue(withThirdRow, emptyList())
