@@ -48,6 +48,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
@@ -1260,7 +1261,8 @@ private fun NotesListScreen(
                                     shadowElevation = if (draggedId == note.id) 12.dp.toPx() else 0f
                                 },
                             colors = androidx.compose.material3.CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                                containerColor = note.colorArgb?.let { Color(it).copy(alpha = 0.16f) }
+                                    ?: MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
                             ),
                             border = BorderStroke(
                                 if (note.id in selectedNoteIds) 1.5.dp else 1.dp,
@@ -1294,7 +1296,7 @@ private fun NotesListScreen(
                                         .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
                                     Text(
-                                        if (hideNotePreviews) "••••••••" else note.title.ifBlank { "Без названия" },
+                                        note.title.ifBlank { "Без названия" },
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     val preview = note.blocks
@@ -1428,12 +1430,12 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-// An invisible Unicode sentinel identifies each checklist row without exposing
-// a fallback-font glyph. Paragraph indentation reserves the checkbox column for
-// both the first line and every wrapped continuation line.
-internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u200B\u200B"
-internal const val NOTE_CHECKBOX_DONE = "\u200C\u200B\u200B"
-internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
+// Each checklist row starts with a zero-width state marker and three em spaces.
+// The spaces reserve the checkbox column on the first line; paragraph indentation
+// reserves the same column on every wrapped continuation line.
+internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003\u2003"
+internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003\u2003"
+internal const val NOTE_CHECKBOX_MARKER_LENGTH = 4
 
 internal data class EditorTypingFormat(
     val bold: Boolean = false,
@@ -1677,9 +1679,9 @@ internal fun buildEditorBody(
         if (length > paragraphStart) {
             addStyle(
                 ParagraphStyle(
-                    lineHeight = 20.sp,
+                    lineHeight = 24.sp,
                     textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
-                        TextIndent(firstLine = 54.sp, restLine = 54.sp)
+                        TextIndent(firstLine = 0.sp, restLine = 54.sp)
                     } else {
                         TextIndent(firstLine = 0.sp, restLine = 0.sp)
                     }
@@ -1992,6 +1994,7 @@ private fun NoteEditorScreen(
     onDiscard: () -> Unit
 ) {
     var title by remember(note.id) { mutableStateOf(note.title) }
+    var noteColorArgb by remember(note.id) { mutableStateOf(note.colorArgb) }
     val checkboxMarkerColor = MaterialTheme.colorScheme.primary
     val checkedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     var blocks by remember(note.id) {
@@ -2142,7 +2145,8 @@ private fun NoteEditorScreen(
         return note.copy(
             title = title.trim(), body = legacyBody, textStyles = legacyStyles,
             checklist = legacyChecklist, blocks = meaningfulBlocks, kind = NoteKind.NOTE,
-            updatedAt = if (hasBeenEdited) editedAt else note.updatedAt
+            updatedAt = if (hasBeenEdited) editedAt else note.updatedAt,
+            colorArgb = noteColorArgb
         )
     }
 
@@ -2228,7 +2232,7 @@ private fun NoteEditorScreen(
                 tonalElevation = 3.dp
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Start
                 ) {
@@ -2279,6 +2283,14 @@ private fun NoteEditorScreen(
                             contentDescription = "Переключить строку чек-листа",
                             tint = if (checklistMode) MaterialTheme.colorScheme.onPrimaryContainer
                                 else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    listOf(0xFFE57373, 0xFFFFB74D, 0xFFFFD54F, 0xFF81C784, 0xFF64B5F6, 0xFF9575CD, 0xFF90A4AE).forEach { argb ->
+                        Box(
+                            Modifier.size(25.dp).padding(4.dp).clip(RoundedCornerShape(50))
+                                .background(Color(argb.toInt()))
+                                .border(if (noteColorArgb == argb.toInt()) 2.dp else 0.dp, MaterialTheme.colorScheme.onSurfaceVariant, RoundedCornerShape(50))
+                                .clickable { noteColorArgb = if (noteColorArgb == argb.toInt()) null else argb.toInt(); markDirty() }
                         )
                     }
                     IconButton(onClick = ::copyWholeNote) {
@@ -2440,7 +2452,7 @@ private fun NoteEditorScreen(
                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface,
                         fontSize = 18.sp,
-                        lineHeight = 20.sp
+                        lineHeight = 24.sp
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     onTextLayout = { bodyTextLayout = it },
@@ -3977,20 +3989,20 @@ private fun FileVaultScreen(
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 ids.mapNotNull { id ->
-                                    runCatching { repository.copyFrom(source, id) }.exceptionOrNull()?.let { id to it }
+                                    runCatching { repository.moveFrom(source, id) }.exceptionOrNull()?.let { id to it }
                                 }
                             }
                             reload()
                             busy = false
                             selectedMainVaultIds = emptySet()
                             message = if (result.isEmpty()) {
-                                "Скопировано в секретное хранилище: ${ids.size}. Оригиналы в обычном хранилище сохранены."
+                                "Перемещено в секретное хранилище: ${ids.size}. Оригиналы удалены из обычного хранилища."
                             } else {
-                                "Скопировано: ${ids.size - result.size} из ${ids.size}. Ошибки: ${result.size}. Оригиналы сохранены."
+                                "Перемещено: ${ids.size - result.size} из ${ids.size}. Ошибки: ${result.size}. Неудачные оригиналы сохранены."
                             }
                         }
                     }
-                ) { Text("Копировать (${selectedMainVaultIds.size})") }
+                ) { Text("Переместить (${selectedMainVaultIds.size})") }
             },
             dismissButton = {
                 TextButton(onClick = { showMainVaultPicker = false; selectedMainVaultIds = emptySet() }) {
@@ -4296,7 +4308,7 @@ private fun FileVaultScreen(
                             )
                         }
                         items(
-                            dayFiles.sortedByDescending { it.dateTakenAt ?: it.addedAt }.chunked(3),
+                            dayFiles.sortedByDescending { it.dateTakenAt ?: it.addedAt }.chunked(2),
                             key = { row -> "images-${row.first().id}" }
                         ) { rowFiles ->
                             Row(
@@ -4315,7 +4327,7 @@ private fun FileVaultScreen(
                                         onPreview = { previewTarget = item }
                                     )
                                 }
-                                repeat(3 - rowFiles.size) { Spacer(Modifier.weight(1f)) }
+                                repeat(2 - rowFiles.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
@@ -4361,7 +4373,7 @@ private fun VaultImageTile(
         item.id,
         repository
     ) {
-        value = withContext(Dispatchers.IO) { repository.loadThumbnail(item.id, 420) }
+        value = withContext(Dispatchers.IO) { repository.loadThumbnail(item.id, 560) }
     }
     
     
@@ -4383,7 +4395,7 @@ private fun VaultImageTile(
     ) {
         Column(Modifier.padding(5.dp)) {
             Box(
-                modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                modifier = Modifier.fillMaxWidth().aspectRatio(1.12f)
                     .clip(RoundedCornerShape(7.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center

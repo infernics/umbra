@@ -44,7 +44,8 @@ data class Note(
     val kind: NoteKind = NoteKind.NOTE,
     val updatedAt: Long = System.currentTimeMillis(),
     
-    val sortOrder: Long = Long.MAX_VALUE
+    val sortOrder: Long = Long.MAX_VALUE,
+    val colorArgb: Int? = null
 )
 
 
@@ -179,7 +180,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                         blocks = documentBlocks,
                         kind = kind,
                         updatedAt = updatedAt,
-                        sortOrder = json.optLong("sortOrder", Long.MAX_VALUE)
+                        sortOrder = json.optLong("sortOrder", Long.MAX_VALUE),
+                        colorArgb = if (json.has("colorArgb") && !json.isNull("colorArgb")) json.optInt("colorArgb") else null
                     ).also { note ->
                         
                         if (legacyRecord || blocksJson == null) runCatching { writeNote(note, file) }
@@ -265,6 +267,7 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
             .put("kind", note.kind.name)
             .put("updatedAt", note.updatedAt)
             .put("sortOrder", note.sortOrder)
+            .put("colorArgb", note.colorArgb)
         val encrypted = crypto.encrypt(json.toString(), Crypto.contextAad("note-record", note.id))
         try {
             AtomicFileIO.writeBytes(target, encrypted)

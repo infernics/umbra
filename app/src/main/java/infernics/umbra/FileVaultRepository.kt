@@ -88,7 +88,8 @@ class FileVaultRepository(
                     file.name.startsWith("$cachePrefix-thumbnail-") ||
                     file.name.startsWith("$cachePrefix-date-") ||
                     file.name.startsWith("$cachePrefix-playback-") ||
-                    file.name.startsWith("$cachePrefix-transfer-")
+                    file.name.startsWith("$cachePrefix-transfer-") ||
+                    file.name.startsWith("$cachePrefix-video-")
             }?.forEach(::overwriteAndDelete)
             cleanupOrphans()
         }
@@ -308,6 +309,56 @@ class FileVaultRepository(
         } finally {
             runCatching { pipeInput.close() }
             runCatching { pipeOutput.close() }
+        }
+    }
+
+    /** Copies and verifies the encrypted destination before deleting the source item. */
+    fun moveFrom(source: FileVaultRepository, sourceId: String): VaultFile {
+        val moved = copyFrom(source, sourceId)
+        try {
+            source.delete(sourceId)
+        } catch (error: Exception) {
+            // Do not discard the verified destination if source cleanup fails.
+            throw IllegalStateException("Файл скопирован, но исходник не удалось удалить.", error)
+        }
+        return moved
+    }
+
+    fun saveCapturedVideo(sourceFile: File): VaultFile = StorageGate.withAccess(generation) {
+        require(sourceFile.isFile && sourceFile.length() > 0L) { "Видеозапись пуста" }
+        val timestamp = System.currentTimeMillis()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(timestamp))
+        val itemId = UUID.randomUUID().toString()
+        val item = VaultFile(itemId, "Видео_$stamp.mp4", "video/mp4", 0L, timestamp)
+        val dataTemp = File(root, "$itemId.data.tmp")
+        val metaTemp = File(root, "$itemId.meta.tmp")
+        val dataTarget = dataFile(itemId)
+        val metaTarget = metadataFile(itemId)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val size = sourceFile.inputStream().use { source ->
+                FileOutputStream(dataTemp, false).use { output ->
+                    crypto.encryptStream(DigestInputStream(source, digest), output,
+                        Crypto.contextAad("file-data", itemId)).also { output.fd.sync() }
+                }
+            }
+            val expectedDigest = digest.digest()
+            try {
+                val saved = item.copy(sizeBytes = size)
+                verifyEncryptedFile(dataTemp, itemId, size, expectedDigest)
+                val metadata = crypto.encrypt(metadataJson(saved), Crypto.contextAad("file-metadata", itemId))
+                try { FileOutputStream(metaTemp, false).use { it.write(metadata); it.fd.sync() } }
+                finally { metadata.fill(0) }
+                verifyEncryptedMetadata(metaTemp, saved)
+                commitNewVaultPair(dataTemp, metaTemp, dataTarget, metaTarget)
+                verifyEncryptedFile(dataTarget, itemId, size, expectedDigest)
+                verifyEncryptedMetadata(metaTarget, saved)
+                saved
+            } finally { expectedDigest.fill(0) }
+        } catch (error: Exception) {
+            overwriteAndDelete(dataTemp); overwriteAndDelete(metaTemp)
+            overwriteAndDelete(dataTarget); overwriteAndDelete(metaTarget)
+            throw error
         }
     }
 

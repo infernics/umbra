@@ -16,10 +16,10 @@ import org.junit.Test
 class NoteEditorTextLogicTest {
     @Test
     fun checkboxMarkerReservesSpaceAfterVisualCheckbox() {
-        assertEquals(3, NOTE_CHECKBOX_MARKER_LENGTH)
+        assertEquals(4, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_DONE.length)
-        assertEquals("\u200B\u200B", NOTE_CHECKBOX_EMPTY.substring(1))
+        assertEquals("\u2003\u2003\u2003", NOTE_CHECKBOX_EMPTY.substring(1))
         assertEquals(NOTE_CHECKBOX_EMPTY.substring(1), NOTE_CHECKBOX_DONE.substring(1))
         assertFalse(NOTE_CHECKBOX_EMPTY.startsWith("☐"))
         assertFalse(NOTE_CHECKBOX_DONE.startsWith("☑"))
@@ -199,9 +199,9 @@ class NoteEditorTextLogicTest {
         val restored = restoreEditorTextFieldValue(blocks, incoming, Color.Blue, Color.Gray)
 
         assertEquals(canonical.text, restored.text)
-        assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 20.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 24.sp })
         assertTrue(restored.annotatedString.paragraphStyles.any {
-            it.item.textIndent?.firstLine == 54.sp && it.item.textIndent?.restLine == 54.sp
+            it.item.textIndent?.firstLine == 0.sp && it.item.textIndent?.restLine == 54.sp
         })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {

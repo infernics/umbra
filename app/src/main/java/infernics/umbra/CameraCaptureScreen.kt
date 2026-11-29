@@ -15,6 +15,13 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -32,6 +39,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FloatingActionButton
@@ -59,6 +68,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -89,15 +99,29 @@ internal fun CameraCaptureScreen(
         )
     }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var videoRecording by remember { mutableStateOf<Recording?>(null) }
+    var recordingVideo by remember { mutableStateOf(false) }
     var cameraReady by remember { mutableStateOf(false) }
     var capturing by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
-    var statusMessage by remember { mutableStateOf("Фотографии сохраняются сразу в зашифрованное хранилище.") }
+    var statusMessage by remember { mutableStateOf("Фото и видео сохраняются в зашифрованное хранилище.") }
     val canSwitchCamera = cameraAvailability?.let { it.first && it.second } == true
+    var hasAudioPermission by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+    }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!activity.stoppedDuringTemporarySystemUi) {
+            activity.allowTemporarySystemUi = false
+            activity.preserveSessionOnTemporaryUiReturn = false
+        }
+        hasAudioPermission = granted
+        if (!granted) statusMessage = "Для видео со звуком разрешите доступ к микрофону. Фото по-прежнему доступны."
+    }
 
     
     BackHandler {
-        if (!capturing) onClose()
+        if (!capturing && !recordingVideo) onClose()
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -143,6 +167,7 @@ internal fun CameraCaptureScreen(
 
         cameraReady = false
         imageCapture = null
+        videoCapture = null
         cameraError = null
 
         try {
@@ -164,19 +189,25 @@ internal fun CameraCaptureScreen(
                 .setJpegQuality(94)
                 .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
                 .build()
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.fromOrderedList(listOf(Quality.HD, Quality.SD, Quality.LOWEST)))
+                .build()
+            val video = VideoCapture.withOutput(recorder)
 
             provider.unbindAll()
-            provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+            provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, video)
             if (screenActive.get()) {
                 imageCapture = capture
+                videoCapture = video
                 cameraReady = true
                 cameraError = null
             } else {
-                provider.unbind(preview, capture)
+                provider.unbind(preview, capture, video)
             }
         } catch (error: Exception) {
             if (screenActive.get()) {
                 imageCapture = null
+                videoCapture = null
                 cameraReady = false
                 cameraError = error.message?.take(180)
                     ?.let { "Не удалось запустить камеру: $it" }
@@ -252,7 +283,7 @@ internal fun CameraCaptureScreen(
                         .background(Color.Black.copy(alpha = 0.42f)).padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onClose, enabled = !capturing) {
+                    IconButton(onClick = onClose, enabled = !capturing && !recordingVideo) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Назад", tint = Color.White)
                     }
                     Text("Камера Umbra", color = Color.White, style = MaterialTheme.typography.titleMedium)
@@ -276,7 +307,7 @@ internal fun CameraCaptureScreen(
                                     }
                                 }
                             },
-                            enabled = cameraReady && !capturing
+                            enabled = cameraReady && !capturing && !recordingVideo
                         ) {
                             Icon(
                                 Icons.Default.Cameraswitch,
@@ -302,7 +333,7 @@ internal fun CameraCaptureScreen(
                     ) {
                         Text(message, color = Color.White)
                         Spacer(Modifier.height(12.dp))
-                        Button(onClick = onClose, enabled = !capturing) { Text("Закрыть") }
+                        Button(onClick = onClose, enabled = !capturing && !recordingVideo) { Text("Закрыть") }
                     }
                 }
             }
@@ -321,7 +352,7 @@ internal fun CameraCaptureScreen(
                     FloatingActionButton(
                         onClick = {
                             val capture = imageCapture
-                            if (capture == null || !cameraReady || capturing || cameraError != null) return@FloatingActionButton
+                            if (capture == null || !cameraReady || capturing || recordingVideo || cameraError != null) return@FloatingActionButton
                             capturing = true
                             statusMessage = "Снимаем и шифруем фотографию…"
                             capture.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
@@ -382,6 +413,73 @@ internal fun CameraCaptureScreen(
                             Icon(Icons.Default.PhotoCamera, contentDescription = "Сделать снимок",
                                 modifier = Modifier.size(30.dp))
                         }
+                    }
+                    Spacer(Modifier.width(24.dp))
+                    FloatingActionButton(
+                        onClick = {
+                            if (recordingVideo) {
+                                videoRecording?.stop()
+                                statusMessage = "Завершаем и шифруем видео…"
+                                return@FloatingActionButton
+                            }
+                            val capture = videoCapture ?: return@FloatingActionButton
+                            if (!cameraReady || capturing || cameraError != null) return@FloatingActionButton
+                            if (!hasAudioPermission) {
+                                activity.allowTemporarySystemUi = true
+                                activity.preserveSessionOnTemporaryUiReturn = true
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                return@FloatingActionButton
+                            }
+                            val temp = File(context.cacheDir, "${if (storageDirectoryName == HiddenVault.DIRECTORY_NAME) "media" else "umbra"}-video-${System.currentTimeMillis()}.mp4")
+                            val options = FileOutputOptions.Builder(temp).build()
+                            try {
+                                val pending = capture.output.prepareRecording(context, options).withAudioEnabled()
+                                videoRecording = pending.start(ContextCompat.getMainExecutor(context)) { event ->
+                                    if (event is VideoRecordEvent.Start) {
+                                        recordingVideo = true
+                                        statusMessage = "Видеозапись идёт… Нажмите Stop для завершения."
+                                    } else if (event is VideoRecordEvent.Finalize) {
+                                        recordingVideo = false
+                                        videoRecording = null
+                                        activity.lifecycleScope.launch {
+                                            try {
+                                                if (event.hasError()) error("Ошибка записи видео (${event.error})")
+                                                statusMessage = "Шифруем видео…"
+                                                withContext(Dispatchers.IO) { repository.saveCapturedVideo(temp) }
+                                                statusMessage = "Видео зашифровано и сохранено в хранилище."
+                                            } catch (error: Exception) {
+                                                statusMessage = "Не удалось сохранить видео: ${error.message ?: "ошибка"}"
+                                            } finally {
+                                                withContext(Dispatchers.IO) {
+                                                    if (temp.exists()) {
+                                                        runCatching { java.io.RandomAccessFile(temp, "rw").use { file ->
+                                                            val zeros = ByteArray(8192)
+                                                            var left = file.length()
+                                                            file.seek(0)
+                                                            while (left > 0) { val count = minOf(left, zeros.size.toLong()).toInt(); file.write(zeros, 0, count); left -= count }
+                                                            file.fd.sync()
+                                                        } }
+                                                        temp.delete()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                recordingVideo = true
+                            } catch (error: Exception) {
+                                recordingVideo = false
+                                statusMessage = "Не удалось начать видеозапись: ${error.message ?: "ошибка"}"
+                                temp.delete()
+                            }
+                        },
+                        modifier = Modifier.size(60.dp),
+                        containerColor = if (recordingVideo) Color(0xFFB3261E) else Color.White,
+                        contentColor = if (recordingVideo) Color.White else Color.Black
+                    ) {
+                        Icon(if (recordingVideo) Icons.Default.Stop else Icons.Default.Videocam,
+                            contentDescription = if (recordingVideo) "Остановить видео" else "Записать видео",
+                            modifier = Modifier.size(28.dp))
                     }
                 }
             }
