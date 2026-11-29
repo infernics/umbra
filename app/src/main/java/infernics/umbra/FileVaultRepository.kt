@@ -227,6 +227,61 @@ class FileVaultRepository(
         )
     }
 
+    fun saveAudioRecording(input: InputStream): VaultFile = StorageGate.withAccess(generation) {
+        val timestamp = System.currentTimeMillis()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(timestamp))
+        val itemId = UUID.randomUUID().toString()
+        val item = VaultFile(
+            id = itemId,
+            name = "Запись_$stamp.aac",
+            mimeType = "audio/aac",
+            sizeBytes = 0L,
+            addedAt = timestamp
+        )
+        val dataTemp = File(root, "$itemId.data.tmp")
+        val metaTemp = File(root, "$itemId.meta.tmp")
+        val dataTarget = dataFile(itemId)
+        val metaTarget = metadataFile(itemId)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val size = input.use { source ->
+                FileOutputStream(dataTemp, false).use { encryptedOutput ->
+                    crypto.encryptStream(DigestInputStream(source, digest), encryptedOutput,
+                        Crypto.contextAad("file-data", itemId)).also { encryptedOutput.fd.sync() }
+                }
+            }
+            require(size > 0L) { "Аудиозапись пуста" }
+            val expectedDigest = digest.digest()
+            try {
+                val savedItem = item.copy(sizeBytes = size)
+                verifyEncryptedFile(dataTemp, itemId, size, expectedDigest)
+                val encryptedMetadata = crypto.encrypt(metadataJson(savedItem),
+                    Crypto.contextAad("file-metadata", itemId))
+                try {
+                    FileOutputStream(metaTemp, false).use { output ->
+                        output.write(encryptedMetadata)
+                        output.fd.sync()
+                    }
+                } finally {
+                    encryptedMetadata.fill(0)
+                }
+                verifyEncryptedMetadata(metaTemp, savedItem)
+                commitNewVaultPair(dataTemp, metaTemp, dataTarget, metaTarget)
+                verifyEncryptedFile(dataTarget, itemId, size, expectedDigest)
+                verifyEncryptedMetadata(metaTarget, savedItem)
+                return@withAccess savedItem
+            } finally {
+                expectedDigest.fill(0)
+            }
+        } catch (error: Exception) {
+            overwriteAndDelete(dataTemp)
+            overwriteAndDelete(metaTemp)
+            overwriteAndDelete(dataTarget)
+            overwriteAndDelete(metaTarget)
+            throw error
+        }
+    }
+
     private fun importEncryptedCopy(uri: Uri): VaultFile {
         val displayName = queryDisplayName(uri).ifBlank { "Файл_${System.currentTimeMillis()}" }
         val name = displayName.substringAfterLast('/').substringAfterLast('\\').take(180)

@@ -19,7 +19,8 @@ class NoteEditorTextLogicTest {
         assertEquals(3, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_DONE.length)
-        assertTrue(NOTE_CHECKBOX_EMPTY.endsWith("\u2003"))
+        assertEquals("\u200B\u200B", NOTE_CHECKBOX_EMPTY.substring(1))
+        assertEquals(NOTE_CHECKBOX_EMPTY.substring(1), NOTE_CHECKBOX_DONE.substring(1))
         assertFalse(NOTE_CHECKBOX_EMPTY.startsWith("☐"))
         assertFalse(NOTE_CHECKBOX_DONE.startsWith("☑"))
     }
@@ -199,7 +200,9 @@ class NoteEditorTextLogicTest {
 
         assertEquals(canonical.text, restored.text)
         assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 20.sp })
-        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.textIndent?.restLine == 36.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.any {
+            it.item.textIndent?.firstLine == 44.sp && it.item.textIndent?.restLine == 44.sp
+        })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {
             it.start == markerStart && it.end == markerStart + NOTE_CHECKBOX_MARKER_LENGTH && it.item.color.alpha == 0f

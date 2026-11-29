@@ -14,6 +14,8 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -22,6 +24,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -55,6 +58,8 @@ import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Search
@@ -90,6 +95,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -196,7 +202,9 @@ private fun UmbraApp(activity: MainActivity) {
     var wipeAttempt by remember { mutableStateOf(0) }
     var lockCleanupPending by remember { mutableStateOf(false) }
     val lockMainVault: () -> Unit = {
-        if (crypto != null && !lockCleanupPending) {
+        if (AudioRecordingService.isRecording.value) {
+            Toast.makeText(activity, "Остановите диктофон перед блокировкой Umbra.", Toast.LENGTH_LONG).show()
+        } else if (crypto != null && !lockCleanupPending) {
             lockCleanupPending = true
             appScope.launch {
                 
@@ -245,8 +253,20 @@ private fun UmbraApp(activity: MainActivity) {
     
     
     val lifecycleOwner = LocalLifecycleOwner.current
+    var backgroundAtElapsed by remember { mutableStateOf(0L) }
+    var recordingWasActive by remember { mutableStateOf(AudioRecordingService.isRecording.value) }
+    val audioRecording by AudioRecordingService.isRecording.collectAsState()
+    LaunchedEffect(audioRecording) {
+        if (recordingWasActive && !audioRecording && backgroundAtElapsed != 0L && !activity.backupOperationInProgress) {
+            val elapsed = SystemClock.elapsedRealtime() - backgroundAtElapsed
+            if (AutoLockPolicy.shouldLockImmediately(autoLockMinutes) ||
+                AutoLockPolicy.shouldLockAfterBackground(autoLockMinutes, elapsed)) {
+                lockMainVault()
+            }
+        }
+        recordingWasActive = audioRecording
+    }
     DisposableEffect(lifecycleOwner, autoLockMinutes) {
-        var backgroundAtElapsed = 0L
         var pendingLockJob: Job? = null
         val timeoutMs = AutoLockPolicy.timeoutMillis(autoLockMinutes)
         val observer = LifecycleEventObserver { _, event ->
@@ -258,12 +278,12 @@ private fun UmbraApp(activity: MainActivity) {
                         backgroundAtElapsed = SystemClock.elapsedRealtime()
                         pendingLockJob?.cancel()
                         when {
-                            AutoLockPolicy.shouldLockImmediately(autoLockMinutes) && !activity.backupOperationInProgress -> lockMainVault()
+                            AutoLockPolicy.shouldLockImmediately(autoLockMinutes) && !activity.backupOperationInProgress && !AudioRecordingService.isRecording.value -> lockMainVault()
                             autoLockMinutes > 0 -> {
                                 pendingLockJob = appScope.launch {
                                     delay(timeoutMs)
                                     if (backgroundAtElapsed != 0L && !activity.allowTemporarySystemUi &&
-                                        !activity.backupOperationInProgress) {
+                                        !activity.backupOperationInProgress && !AudioRecordingService.isRecording.value) {
                                         lockMainVault()
                                     }
                                 }
@@ -285,11 +305,11 @@ private fun UmbraApp(activity: MainActivity) {
                         activity.preserveSessionOnTemporaryUiReturn = false
                         backgroundAtElapsed = 0L
                         pendingLockJob?.cancel()
-                        if (!preserveSession && !activity.backupOperationInProgress) lockMainVault()
+                        if (!preserveSession && !activity.backupOperationInProgress && !AudioRecordingService.isRecording.value) lockMainVault()
                     } else if (backgroundAtElapsed != 0L) {
                         pendingLockJob?.cancel()
                         val elapsed = SystemClock.elapsedRealtime() - backgroundAtElapsed
-                        if (!activity.backupOperationInProgress &&
+                        if (!activity.backupOperationInProgress && !AudioRecordingService.isRecording.value &&
                             AutoLockPolicy.shouldLockAfterBackground(autoLockMinutes, elapsed)) lockMainVault()
                         backgroundAtElapsed = 0L
                     }
@@ -910,7 +930,11 @@ private fun MainScreen(
             FileVaultScreen(
                 activity = activity,
                 crypto = sessionCrypto,
-                onBack = { hiddenCrypto = null },
+                onBack = {
+                    if (AudioRecordingService.isRecording.value) {
+                        Toast.makeText(activity, "Остановите диктофон перед выходом из секретного хранилища.", Toast.LENGTH_LONG).show()
+                    } else hiddenCrypto = null
+                },
                 onLock = onLock,
                 onOpenCamera = { cameraVisible = true },
                 storageDirectoryName = HiddenVault.DIRECTORY_NAME
@@ -1032,6 +1056,7 @@ private fun NotesHomeScreen(
         )
     } else {
         NotesListScreen(
+            crypto = crypto,
             notes = notes,
             loaded = loaded,
             onNew = {
@@ -1080,6 +1105,7 @@ private fun NotesHomeScreen(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun NotesListScreen(
+    crypto: Crypto,
     notes: List<Note>,
     loaded: Boolean,
     onNew: () -> Unit,
@@ -1094,6 +1120,7 @@ private fun NotesListScreen(
     onHiddenVaultRequest: () -> Unit
 ) {
     val context = LocalContext.current
+    val audioRecording by AudioRecordingService.isRecording.collectAsState()
     val listState = rememberLazyListState()
     var draggedId by remember { mutableStateOf<String?>(null) }
     var dragOffset by remember { mutableStateOf(0f) }
@@ -1200,6 +1227,9 @@ private fun NotesListScreen(
                             Icons.Default.PhotoCamera,
                             contentDescription = "Снять фото в зашифрованное хранилище"
                         )
+                    }
+                    if (!selectionMode || audioRecording) {
+                        AudioRecordingControl(crypto = crypto, storageDirectoryName = "file_vault")
                     }
                     FloatingActionButton(onClick = onNew) {
                         Icon(Icons.Default.Add, contentDescription = "Создать")
@@ -1413,8 +1443,8 @@ private fun CompactChecklistCheckbox(
 // the sentinel glyph invisible means an IME style refresh can never expose a
 // fallback-font square underneath the real checkbox. The spaces reserve the
 // checkbox hit area and a small gap before the first typed character.
-internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003"
-internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003"
+internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u200B\u200B"
+internal const val NOTE_CHECKBOX_DONE = "\u200C\u200B\u200B"
 internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
 
 internal data class EditorTypingFormat(
@@ -1661,7 +1691,7 @@ internal fun buildEditorBody(
                 ParagraphStyle(
                     lineHeight = 20.sp,
                     textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
-                        TextIndent(firstLine = 0.sp, restLine = 36.sp)
+                        TextIndent(firstLine = 44.sp, restLine = 44.sp)
                     } else {
                         TextIndent(firstLine = 0.sp, restLine = 0.sp)
                     }
@@ -2451,7 +2481,7 @@ private fun NoteEditorScreen(
                         val currentMarker = checklistLineStarts[markerIndex]
                         if (layoutLineStart in 0 until layout.layoutInput.text.length) {
                             val cursorRect = layout.getCursorRect(layoutLineStart)
-                            val offsetX = with(density) { cursorRect.left.toDp() }
+                            val offsetX = 0.dp
                             val offsetY = with(density) { cursorRect.center.y.toDp() - 18.dp }
                             CompactChecklistCheckbox(
                                 checked = currentMarker.second,
@@ -2485,6 +2515,7 @@ private fun ContactsScreen(
     directoryName: String = ContactRepository.DIRECTORY_NAME,
     vaultContext: String = ContactRepository.MAIN_VAULT_CONTEXT,
     embedded: Boolean = false,
+    onContactsCountChanged: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -2504,6 +2535,7 @@ private fun ContactsScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     val selectionMode = selectedIds.isNotEmpty()
+    LaunchedEffect(contacts.size) { onContactsCountChanged(contacts.size) }
 
     BackHandler(enabled = embedded && selectionMode) {
         selectedIds = emptySet()
@@ -2716,7 +2748,9 @@ private fun ContactsScreen(
                         ),
                         colors = if (selected) androidx.compose.material3.CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        ) else androidx.compose.material3.CardDefaults.cardColors()
+                        ) else androidx.compose.material3.CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        )
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -3491,6 +3525,60 @@ private fun SettingRow(
 }
 
 
+@Composable
+private fun AudioRecordingControl(
+    crypto: Crypto,
+    storageDirectoryName: String,
+    onRecordingFinished: (() -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val recording by AudioRecordingService.isRecording.collectAsState()
+    val recordingError by AudioRecordingService.lastError.collectAsState()
+    var wasRecording by remember { mutableStateOf(recording) }
+    val permissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            runCatching { AudioRecordingService.start(context, crypto, storageDirectoryName) }
+                .onFailure { Toast.makeText(context, "Не удалось запустить диктофон: ${it.message}", Toast.LENGTH_LONG).show() }
+        } else {
+            Toast.makeText(context, "Для записи нужен доступ к микрофону.", Toast.LENGTH_LONG).show()
+        }
+    }
+    LaunchedEffect(recording) {
+        if (wasRecording && !recording) onRecordingFinished?.invoke()
+        wasRecording = recording
+    }
+    LaunchedEffect(recordingError) {
+        if (recordingError != null) {
+            Toast.makeText(context, recordingError, Toast.LENGTH_LONG).show()
+            AudioRecordingService.lastError.value = null
+        }
+    }
+    SmallFloatingActionButton(
+        onClick = {
+            if (recording) {
+                AudioRecordingService.stop(context)
+            } else {
+                val permissions = buildList {
+                    add(Manifest.permission.RECORD_AUDIO)
+                    if (android.os.Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+                }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
+                if (permissions.isEmpty()) {
+                    runCatching { AudioRecordingService.start(context, crypto, storageDirectoryName) }
+                        .onFailure { Toast.makeText(context, "Не удалось запустить диктофон: ${it.message}", Toast.LENGTH_LONG).show() }
+                } else permissionLauncher.launch(permissions.toTypedArray())
+            }
+        }
+    ) {
+        Icon(
+            if (recording) Icons.Default.Stop else Icons.Default.Mic,
+            contentDescription = if (recording) "Остановить запись" else "Начать аудиозапись"
+        )
+    }
+}
+
 private fun selectedDocumentUris(data: Intent?): List<Uri> {
     if (data == null) return emptyList()
     val selected = mutableListOf<Uri>()
@@ -3517,6 +3605,7 @@ private fun FileVaultScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val audioRecording by AudioRecordingService.isRecording.collectAsState()
     val repository = remember(crypto, storageDirectoryName) {
         FileVaultRepository(context, crypto, storageDirectoryName)
     }
@@ -3533,6 +3622,21 @@ private fun FileVaultScreen(
     var pendingBatchExportIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var showSearch by remember(storageDirectoryName) { mutableStateOf(false) }
     var searchQuery by remember(storageDirectoryName) { mutableStateOf("") }
+    var contactsCount by remember(storageDirectoryName) { mutableStateOf(0) }
+
+    LaunchedEffect(crypto, storageDirectoryName) {
+        contactsCount = runCatching {
+            withContext(Dispatchers.IO) {
+                val hidden = storageDirectoryName == HiddenVault.DIRECTORY_NAME
+                ContactRepository(
+                    context,
+                    crypto,
+                    if (hidden) HiddenVault.DIRECTORY_NAME else ContactRepository.DIRECTORY_NAME,
+                    if (hidden) ContactRepository.HIDDEN_VAULT_CONTEXT else ContactRepository.MAIN_VAULT_CONTEXT
+                ).loadAll().size
+            }
+        }.getOrDefault(0)
+    }
 
     BackHandler {
         if (selectionMode) {
@@ -3766,12 +3870,7 @@ private fun FileVaultScreen(
                 title = {
                     if (selectionMode) Text("Выбрано: ${selectedIds.size}")
                     else if (selectedTab == 2) Text("Контакты")
-                    else Column {
-                        Text("Файловое хранилище")
-                        Text("Файлы шифруются отдельно от заметок",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    else Text("Хранилище")
                 },
                 navigationIcon = {
                     IconButton(onClick = {
@@ -3813,8 +3912,13 @@ private fun FileVaultScreen(
                             }
                         }
                     }
+                    if (selectedTab == 2 && audioRecording && !selectionMode) {
+                        IconButton(onClick = { AudioRecordingService.stop(context) }) {
+                            Icon(Icons.Default.Stop, contentDescription = "Остановить аудиозапись")
+                        }
+                    }
                     if (!selectionMode) {
-                        IconButton(onClick = onLock) {
+                        IconButton(onClick = onLock, enabled = !audioRecording) {
                             Icon(Icons.Default.Lock, contentDescription = "Заблокировать")
                         }
                     }
@@ -3831,6 +3935,11 @@ private fun FileVaultScreen(
                         Icon(Icons.Default.PhotoCamera, contentDescription = "Открыть камеру")
                     }
                 }
+                if (selectedTab != 2 && (!selectionMode || audioRecording)) AudioRecordingControl(
+                    crypto = crypto,
+                    storageDirectoryName = storageDirectoryName,
+                    onRecordingFinished = { scope.launch { reload() } }
+                )
                 if (selectedTab != 2) FloatingActionButton(
                     onClick = {
                         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -3887,12 +3996,12 @@ private fun FileVaultScreen(
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Документы (${otherFiles.size})") }
+                    text = { Text("Файлы (${otherFiles.size})") }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    text = { Text("Контакты") }
+                    text = { Text("Контакты ($contactsCount)") }
                 )
             }
             if (showSearch) {
@@ -3921,6 +4030,7 @@ private fun FileVaultScreen(
                     vaultContext = if (storageDirectoryName == HiddenVault.DIRECTORY_NAME)
                         ContactRepository.HIDDEN_VAULT_CONTEXT else ContactRepository.MAIN_VAULT_CONTEXT,
                     embedded = true,
+                    onContactsCountChanged = { contactsCount = it },
                     modifier = Modifier.weight(1f)
                 )
                 loading || busy -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -3946,8 +4056,8 @@ private fun FileVaultScreen(
                         Icon(Icons.Default.FolderOpen, contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(38.dp))
                         Spacer(Modifier.height(10.dp))
-                        Text(if (otherFiles.isEmpty()) "Документов пока нет" else "Ничего не найдено")
-                        Text(if (otherFiles.isEmpty()) "Добавьте документ кнопкой «+»." else "Измените название или дату поиска.",
+                        Text(if (otherFiles.isEmpty()) "Файлов пока нет" else "Ничего не найдено")
+                        Text(if (otherFiles.isEmpty()) "Добавьте файл кнопкой «+»." else "Измените название или дату поиска.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall)
                     }
@@ -3983,9 +4093,7 @@ private fun FileVaultScreen(
                                         selectionMode = selectionMode,
                                         onToggleSelection = { toggleSelection(item.id) },
                                         onLongSelect = { toggleSelection(item.id) },
-                                        onPreview = { previewTarget = item },
-                                        onExport = { requestExport(item) },
-                                        onDelete = { deleteTarget = item }
+                                        onPreview = { previewTarget = item }
                                     )
                                 }
                                 repeat(3 - rowFiles.size) { Spacer(Modifier.weight(1f)) }
@@ -4025,9 +4133,7 @@ private fun VaultImageTile(
     selectionMode: Boolean,
     onToggleSelection: () -> Unit,
     onLongSelect: () -> Unit,
-    onPreview: () -> Unit,
-    onExport: () -> Unit,
-    onDelete: () -> Unit
+    onPreview: () -> Unit
 ) {
     val thumbnail by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(
         null,
@@ -4049,6 +4155,9 @@ private fun VaultImageTile(
         border = BorderStroke(
             if (selected) 2.dp else 1.dp,
             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        colors = androidx.compose.material3.CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface
         )
     ) {
         Column(Modifier.padding(5.dp)) {
@@ -4081,22 +4190,7 @@ private fun VaultImageTile(
             }
             Spacer(Modifier.height(5.dp))
             Text(item.name, maxLines = 1, style = MaterialTheme.typography.labelSmall)
-            if (!selectionMode) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = onExport, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.SaveAlt, contentDescription = "Экспортировать фото",
-                            modifier = Modifier.size(18.dp))
-                    }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "Удалить фото",
-                            modifier = Modifier.size(18.dp))
-                    }
-                }
-            }
+
         }
     }
 }
@@ -4120,6 +4214,9 @@ private fun VaultDocumentRow(
         border = BorderStroke(
             if (selected) 2.dp else 1.dp,
             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        colors = androidx.compose.material3.CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface
         )
     ) {
         Row(
