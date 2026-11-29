@@ -234,17 +234,17 @@ class NoteEditorTextLogicTest {
 
     @Test
     fun backspaceOnEmptyChecklistRowBetweenParagraphsJoinsNeighbouringRows() {
-        val previous = "Before\\n" + NOTE_CHECKBOX_EMPTY + "\\nAfter"
-        val incomingText = "Before\\n\\nAfter"
+        val previous = "Before\n" + NOTE_CHECKBOX_EMPTY + "\nAfter"
+        val incomingText = "Before\n\nAfter"
         val incoming = TextFieldValue(
             AnnotatedString(incomingText),
-            selection = TextRange("Before\\n".length)
+            selection = TextRange("Before\n".length)
         )
 
         val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
 
-        assertEquals("Before\\nAfter", normalized.text)
-        assertEquals("Before".length + 1, normalized.selection.end)
+        assertEquals("Before\nAfter", normalized.text)
+        assertEquals("Before".length, normalized.selection.end)
     }
 
     @Test
