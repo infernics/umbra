@@ -195,7 +195,7 @@ class NoteEditorTextLogicTest {
 
         assertEquals(canonical.text, restored.text)
         assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 20.sp })
-        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.textIndent.restLine == 45.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.textIndent?.restLine == 45.sp })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {
             it.start == markerStart && it.end == markerStart + NOTE_CHECKBOX_MARKER_LENGTH && it.item.color.alpha == 0f
