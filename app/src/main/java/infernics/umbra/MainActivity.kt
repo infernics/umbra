@@ -3306,6 +3306,12 @@ private fun SettingsScreen(
     val hiddenVaultRequest by rememberUpdatedState(onHiddenVaultRequest)
     val biometricStatus = remember { BiometricVault.canAuthenticate(context) }
     var message by remember { mutableStateOf<String?>(null) }
+    var showOpenSourceLicenses by remember { mutableStateOf(false) }
+    val openSourceLicenseText = remember(context) {
+        runCatching {
+            context.assets.open("licenses/THIRD_PARTY_NOTICES.txt").bufferedReader().use { it.readText() }
+        }.getOrElse { "Не удалось загрузить сведения о лицензиях." }
+    }
     var panicConfigured by remember(panicPasswordConfigured) { mutableStateOf(panicPasswordConfigured) }
     var showPanicDialog by remember { mutableStateOf(false) }
     var showRemovePanicDialog by remember { mutableStateOf(false) }
@@ -3790,6 +3796,21 @@ private fun SettingsScreen(
         )
     }
 
+    if (showOpenSourceLicenses) AlertDialog(
+        onDismissRequest = { showOpenSourceLicenses = false },
+        title = { Text("Открытые лицензии") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())
+            ) {
+                Text(openSourceLicenseText, style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { showOpenSourceLicenses = false }) { Text("Закрыть") }
+        }
+    )
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -3804,7 +3825,7 @@ private fun SettingsScreen(
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
             Text(
-                "Umbra · версия 1.4.31",
+                "Umbra · версия 1.4.40-alpha.1",
                 modifier = Modifier.pointerInput(Unit) {
                     detectTapGestures(onTap = {
                         val now = SystemClock.elapsedRealtime()
@@ -3981,7 +4002,16 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(backupStatus!!, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
             }
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(26.dp))
+            Text("О приложении", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            SettingRow(
+                title = "Открытые лицензии",
+                subtitle = "Сторонние компоненты и условия их использования."
+            ) {
+                TextButton(onClick = { showOpenSourceLicenses = true }) { Text("Посмотреть") }
+            }
+            Spacer(Modifier.height(12.dp))
             Spacer(
                 Modifier.fillMaxWidth().height(1.dp)
                     .background(MaterialTheme.colorScheme.outlineVariant)

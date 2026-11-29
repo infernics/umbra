@@ -3,16 +3,52 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseKeystorePath = System.getenv("UMBRA_RELEASE_KEYSTORE_PATH")
+val releaseStorePassword = System.getenv("UMBRA_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = System.getenv("UMBRA_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("UMBRA_RELEASE_KEY_PASSWORD")
+val releaseSigningReady = !releaseKeystorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+val releaseBuildRequested = gradle.startParameter.taskNames.any {
+    it.contains("release", ignoreCase = true)
+}
+if (releaseBuildRequested && !releaseSigningReady) {
+    error("Release builds require UMBRA_RELEASE_KEYSTORE_PATH, UMBRA_RELEASE_STORE_PASSWORD, UMBRA_RELEASE_KEY_ALIAS and UMBRA_RELEASE_KEY_PASSWORD.")
+}
+
+
 android {
     namespace = "infernics.umbra"
     compileSdk = 35
+
+    signingConfigs {
+        if (releaseSigningReady) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
 
     defaultConfig {
         applicationId = "infernics.umbra"
         minSdk = 26
         targetSdk = 34
-        versionCode = 47
-        versionName = "1.4.39"
+        versionCode = 48
+        versionName = "1.4.40-alpha.1"
+    }
+
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            if (releaseSigningReady) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
     }
 
 
