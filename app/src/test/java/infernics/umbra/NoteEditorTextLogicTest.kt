@@ -233,6 +233,35 @@ class NoteEditorTextLogicTest {
     }
 
     @Test
+    fun backspaceOnEmptyChecklistRowBetweenParagraphsJoinsNeighbouringRows() {
+        val previous = "Before\\n" + NOTE_CHECKBOX_EMPTY + "\\nAfter"
+        val incomingText = "Before\\n\\nAfter"
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange("Before\\n".length)
+        )
+
+        val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
+
+        assertEquals("Before\\nAfter", normalized.text)
+        assertEquals("Before".length + 1, normalized.selection.end)
+    }
+
+    @Test
+    fun deletingChecklistMarkerDoesNotDeleteNonEmptyRowText() {
+        val previous = "Before\\n" + NOTE_CHECKBOX_EMPTY + "Task"
+        val incomingText = "Before\\nTask"
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange("Before\\n".length)
+        )
+
+        val normalized = normalizeChecklistMarkerDeletion(previous, incoming)
+
+        assertEquals("Before\\nTask", normalized.text)
+    }
+
+    @Test
     fun activeTypingStyleAppliesToFollowingInputUntilToggledOff() {
         val normal = EditorTypingFormat()
         val boldMode = toggleEditorTypingFormat(normal, "bold")
