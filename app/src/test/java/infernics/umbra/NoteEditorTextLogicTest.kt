@@ -114,6 +114,38 @@ class NoteEditorTextLogicTest {
     }
 
     @Test
+    fun pressingEnterOnAnEmptyChecklistItemExitsChecklistMode() {
+        val previous = NOTE_CHECKBOX_EMPTY
+        val incomingText = previous + "\n"
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange(incomingText.length)
+        )
+
+        val normalized = normalizeEmptyChecklistEnter(previous, incoming)
+
+        assertEquals("", normalized.text)
+        assertEquals(0, normalized.selection.end)
+        val parsed = editorBlocksFromValue(normalized.annotatedString, emptyList())
+        assertEquals(DocumentBlockType.PARAGRAPH, parsed.single().type)
+    }
+
+    @Test
+    fun pressingEnterOnEmptyChecklistAfterParagraphKeepsOnePlainLine() {
+        val previous = "Текст\n" + NOTE_CHECKBOX_EMPTY
+        val incomingText = previous + "\n"
+        val incoming = TextFieldValue(
+            AnnotatedString(incomingText),
+            selection = TextRange(incomingText.length)
+        )
+
+        val normalized = normalizeEmptyChecklistEnter(previous, incoming)
+
+        assertEquals("Текст\n", normalized.text)
+        assertEquals(normalized.text.length, normalized.selection.end)
+    }
+
+    @Test
     fun backspaceInsideEmptyChecklistMarkerRemovesWholeMarkerAtomically() {
         val previous = NOTE_CHECKBOX_EMPTY
         val incomingText = NOTE_CHECKBOX_EMPTY.dropLast(1)
@@ -162,8 +194,8 @@ class NoteEditorTextLogicTest {
         val restored = restoreEditorTextFieldValue(blocks, incoming, Color.Blue, Color.Gray)
 
         assertEquals(canonical.text, restored.text)
-        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.lineHeight == 20.sp })
-        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.lineHeight == 25.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 20.sp })
+        assertTrue(restored.annotatedString.paragraphStyles.any { it.item.textIndent.restLine == 45.sp })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {
             it.start == markerStart && it.end == markerStart + NOTE_CHECKBOX_MARKER_LENGTH && it.item.color.alpha == 0f
@@ -316,3 +348,4 @@ class NoteEditorTextLogicTest {
     }
 
 }
+

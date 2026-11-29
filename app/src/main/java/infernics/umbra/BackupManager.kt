@@ -63,6 +63,7 @@ internal object BackupArchiveRules {
         if (path.split('/').any { it.isBlank() || it == "." || it == ".." }) return false
         return when {
             path.startsWith("notes/") -> simpleEncryptedName.matches(path.removePrefix("notes/"))
+            path == "${ContactRepository.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}" -> true
             path.startsWith("file_vault/") -> fileEncryptedName.matches(path.removePrefix("file_vault/"))
             path.startsWith("hidden/${HiddenVault.DIRECTORY_NAME}/") ->
                 fileEncryptedName.matches(path.removePrefix("hidden/${HiddenVault.DIRECTORY_NAME}/"))
@@ -79,6 +80,7 @@ internal object BackupArchiveRules {
         path == "hidden/${HiddenVault.METADATA_FILE_NAME}" -> 4096L
         path.endsWith(".meta.enc") -> 1024L * 1024L
         path.startsWith("notes/") -> 16L * 1024L * 1024L
+        path.startsWith("contacts/") -> 16L * 1024L * 1024L
         else -> 1024L * 1024L * 1024L
     }
 
@@ -125,7 +127,7 @@ internal object BackupManager {
     private const val MAX_NOTE_BYTES = 16L * 1024L * 1024L
     private const val PIPE_BUFFER_BYTES = 256 * 1024
     private val TARGET_NAMES = listOf(
-        "notes", "file_vault", HiddenVault.DIRECTORY_NAME,
+        "notes", ContactRepository.DIRECTORY_NAME, "file_vault", HiddenVault.DIRECTORY_NAME,
         HiddenVault.METADATA_FILE_NAME, "key.salt", "key.check", "panic.credential"
     )
 
@@ -392,12 +394,17 @@ internal object BackupManager {
         }
 
         val notesDirectory = File(context.filesDir, "notes")
+        val contactsDirectory = File(context.filesDir, ContactRepository.DIRECTORY_NAME)
         val fileVaultDirectory = File(context.filesDir, "file_vault")
         recoverAtomicFiles(notesDirectory) { it.endsWith(".enc") }
+        recoverAtomicFiles(contactsDirectory) { it.endsWith(".enc") }
         recoverAtomicFiles(fileVaultDirectory) { it.endsWith(".meta.enc") }
         notesDirectory.listFiles().orEmpty()
             .filter { it.isFile && it.name.endsWith(".enc") }
             .forEach { add("notes/${it.name}", it) }
+        contactsDirectory.listFiles().orEmpty()
+            .filter { it.isFile && it.name.endsWith(".enc") }
+            .forEach { add("${ContactRepository.DIRECTORY_NAME}/${it.name}", it) }
         fileVaultDirectory.listFiles().orEmpty()
             .filter { it.isFile && (it.name.endsWith(".data.enc") || it.name.endsWith(".meta.enc")) }
             .forEach { add("file_vault/${it.name}", it) }
@@ -651,6 +658,8 @@ internal object BackupManager {
                     "Заметка не соответствует имени зашифрованной записи."
                 }
             }
+            val encryptedContacts = File(payload, "${ContactRepository.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}")
+            if (encryptedContacts.exists()) validatePrivateContactsBackup(crypto, encryptedContacts)
             val fileIds = File(payload, "file_vault").listFiles().orEmpty()
                 .filter { it.name.endsWith(".meta.enc") }
                 .map { it.name.removeSuffix(".meta.enc") }
@@ -768,6 +777,10 @@ internal object BackupManager {
         }
 
         replace(File(context.filesDir, "notes"), File(payload, "notes"))
+        replace(
+            File(context.filesDir, ContactRepository.DIRECTORY_NAME),
+            File(payload, ContactRepository.DIRECTORY_NAME)
+        )
         replace(File(context.filesDir, "file_vault"), File(payload, "file_vault"))
         replace(
             File(context.filesDir, HiddenVault.DIRECTORY_NAME),

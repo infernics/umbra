@@ -8,12 +8,15 @@ class BackupArchiveRulesTest {
     @Test
     fun acceptsOnlyExpectedEncryptedPayloadPaths() {
         assertTrue(BackupArchiveRules.isAllowedEntryPath("notes/7c0d9d3d-1f91-4d90-a9db-1a6f19ab67b1.enc"))
+        assertTrue(BackupArchiveRules.isAllowedEntryPath("contacts/contacts.enc"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("file_vault/7c0d9d3d-1f91-4d90-a9db-1a6f19ab67b1.data.enc"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("hidden/${HiddenVault.DIRECTORY_NAME}/7c0d9d3d-1f91-4d90-a9db-1a6f19ab67b1.meta.enc"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("hidden/${HiddenVault.METADATA_FILE_NAME}"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("security/main-check.enc"))
         assertFalse(BackupArchiveRules.isAllowedEntryPath("../outside.enc"))
         assertFalse(BackupArchiveRules.isAllowedEntryPath("notes/../../outside.enc"))
+        assertFalse(BackupArchiveRules.isAllowedEntryPath("contacts/../../outside.enc"))
+        assertFalse(BackupArchiveRules.isAllowedEntryPath("contacts/extra.enc"))
         assertFalse(BackupArchiveRules.isAllowedEntryPath("security/biometric-key"))
         assertFalse(BackupArchiveRules.isAllowedEntryPath("/absolute/path.enc"))
     }

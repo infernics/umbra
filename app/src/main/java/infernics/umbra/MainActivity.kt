@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -129,6 +130,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -771,7 +773,7 @@ private fun LockScreen(
     }
 }
 
-private enum class MainPage { NOTES, FILES, SETTINGS }
+private enum class MainPage { NOTES, CONTACTS, FILES, SETTINGS }
 
 @Composable
 private fun MainScreen(
@@ -926,6 +928,7 @@ private fun MainScreen(
     } else when (page) {
         MainPage.NOTES -> NotesHomeScreen(
             crypto = crypto,
+            onOpenContacts = { page = MainPage.CONTACTS },
             onOpenFiles = { page = MainPage.FILES },
             onOpenSettings = { page = MainPage.SETTINGS },
             onOpenCamera = { cameraVisible = true },
@@ -937,6 +940,10 @@ private fun MainScreen(
                     showHiddenUnlock = true
                 }
             }
+        )
+        MainPage.CONTACTS -> ContactsScreen(
+            crypto = crypto,
+            onBack = { page = MainPage.NOTES }
         )
         MainPage.FILES -> FileVaultScreen(
             activity = activity,
@@ -971,6 +978,7 @@ private fun MainScreen(
 @Composable
 private fun NotesHomeScreen(
     crypto: Crypto,
+    onOpenContacts: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCamera: () -> Unit,
@@ -1054,6 +1062,7 @@ private fun NotesHomeScreen(
                     }
                 }
             },
+            onOpenContacts = onOpenContacts,
             onOpenFiles = onOpenFiles,
             onOpenSettings = onOpenSettings,
             onOpenCamera = onOpenCamera,
@@ -1072,6 +1081,7 @@ private fun NotesListScreen(
     onOpen: (Note) -> Unit,
     onReorder: (String, String) -> Unit,
     onDeleteSelected: (Set<String>, (Result<Unit>) -> Unit) -> Unit,
+    onOpenContacts: () -> Unit,
     onOpenFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCamera: () -> Unit,
@@ -1138,6 +1148,9 @@ private fun NotesListScreen(
                             Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные заметки")
                         }
                     } else {
+                        IconButton(onClick = onOpenContacts) {
+                            Icon(Icons.Default.Phone, contentDescription = "Скрытые контакты", modifier = Modifier.size(24.dp))
+                        }
                         IconButton(onClick = onOpenSettings) {
                             Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
                         }
@@ -1523,6 +1536,22 @@ private fun formatAt(annotated: AnnotatedString, requestedOffset: Int): EditorTy
     return EditorTypingFormat(bold, italic, underline, strikethrough)
 }
 
+private fun editorFormatAtSelection(
+    annotated: AnnotatedString,
+    selection: TextRange
+): EditorTypingFormat {
+    if (selection.min == selection.max) return formatAt(annotated, selection.end)
+    val selectedFormats = (selection.min until selection.max).map { offset ->
+        formatAt(annotated, offset)
+    }
+    return EditorTypingFormat(
+        bold = selectedFormats.all { it.bold },
+        italic = selectedFormats.all { it.italic },
+        underline = selectedFormats.all { it.underline },
+        strikethrough = selectedFormats.all { it.strikethrough }
+    )
+}
+
 private fun stylesFromAnnotatedString(
     annotated: AnnotatedString,
     textStart: Int,
@@ -1622,7 +1651,14 @@ internal fun buildEditorBody(
         if (index < blocks.lastIndex) append('\n')
         if (length > paragraphStart) {
             addStyle(
-                ParagraphStyle(lineHeight = if (block.type == DocumentBlockType.CHECKLIST) 25.sp else 20.sp),
+                ParagraphStyle(
+                    lineHeight = 20.sp,
+                    textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
+                        TextIndent(firstLine = 0.sp, restLine = 45.sp)
+                    } else {
+                        TextIndent(firstLine = 0.sp, restLine = 0.sp)
+                    }
+                ),
                 paragraphStart,
                 length
             )
@@ -1714,13 +1750,28 @@ internal fun addChecklistPrefixesToNewLines(
 
     // Only prefix genuinely new lines created by this edit. Existing checklist
     // lines already have a marker and must never receive a duplicate one.
+    val insertedLineStarts = linkedSetOf<Int>()
     val insertAfter = buildList {
         for (index in safeStart until safeEnd) {
             if (source.text[index] != '\n') continue
             val newLineStart = index + 1
             val alreadyHasMarker = source.text.startsWith(NOTE_CHECKBOX_EMPTY, newLineStart) ||
                 source.text.startsWith(NOTE_CHECKBOX_DONE, newLineStart)
-            if (!alreadyHasMarker) add(newLineStart)
+            if (alreadyHasMarker) continue
+            val previousLineStart = source.text.lastIndexOf('\n', index - 1).let { it + 1 }
+            val previousMarkerLength = when {
+                source.text.startsWith(NOTE_CHECKBOX_EMPTY, previousLineStart) -> NOTE_CHECKBOX_MARKER_LENGTH
+                source.text.startsWith(NOTE_CHECKBOX_DONE, previousLineStart) -> NOTE_CHECKBOX_MARKER_LENGTH
+                previousLineStart in insertedLineStarts -> NOTE_CHECKBOX_MARKER_LENGTH
+                else -> 0
+            }
+            if (previousMarkerLength == 0) continue
+            val contentStart = if (previousLineStart in insertedLineStarts) previousLineStart else previousLineStart + previousMarkerLength
+            val previousContent = source.text.substring(contentStart, index)
+            if (previousContent.isNotBlank()) {
+                add(newLineStart)
+                insertedLineStarts += newLineStart
+            }
         }
     }.distinct()
     if (insertAfter.isEmpty()) return source to emptyList()
@@ -1843,6 +1894,40 @@ internal fun normalizeChecklistMarkerDeletion(
         offset <= removeStart -> offset.coerceIn(0, normalized.length)
         offset < removeEnd -> removeStart.coerceIn(0, normalized.length)
         else -> (offset - removedRangeLength).coerceIn(0, normalized.length)
+    }
+    return TextFieldValue(
+        normalized,
+        selection = TextRange(remap(incoming.selection.start), remap(incoming.selection.end)),
+        composition = null
+    )
+}
+
+internal fun normalizeEmptyChecklistEnter(
+    previousText: String,
+    incoming: TextFieldValue
+): TextFieldValue {
+    val change = findEditorTextChange(previousText, incoming.text)
+    if (change.newEnd <= change.start || incoming.text.substring(change.start, change.newEnd) != "\n") {
+        return incoming
+    }
+    val lineStart = editorLineStartAt(previousText, change.start)
+    val markerLength = when {
+        previousText.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) -> NOTE_CHECKBOX_MARKER_LENGTH
+        previousText.startsWith(NOTE_CHECKBOX_DONE, lineStart) -> NOTE_CHECKBOX_MARKER_LENGTH
+        else -> return incoming
+    }
+    val markerEnd = lineStart + markerLength
+    val lineEnd = previousText.indexOf('\n', lineStart).let { if (it < 0) previousText.length else it }
+    if (lineEnd != markerEnd || change.start != markerEnd) return incoming
+
+    val removeEnd = markerEnd + 1
+    if (removeEnd > incoming.text.length || incoming.text[markerEnd] != '\n') return incoming
+    val normalized = replaceAnnotatedRange(incoming.annotatedString, lineStart, removeEnd, "")
+    val removedLength = removeEnd - lineStart
+    fun remap(offset: Int): Int = when {
+        offset <= lineStart -> offset.coerceIn(0, normalized.length)
+        offset < removeEnd -> lineStart.coerceIn(0, normalized.length)
+        else -> (offset - removedLength).coerceIn(0, normalized.length)
     }
     return TextFieldValue(
         normalized,
@@ -1987,12 +2072,12 @@ private fun NoteEditorScreen(
         }
 
         val currentAtStart = formatAt(bodyValue.annotatedString, selection.min)
-        val currentAtEnd = formatAt(bodyValue.annotatedString, (selection.max - 1).coerceAtLeast(selection.min))
+        val currentSelection = editorFormatAtSelection(bodyValue.annotatedString, selection)
         val currentlyEnabled = when (formatName) {
-            "bold" -> currentAtStart.bold && currentAtEnd.bold
-            "italic" -> currentAtStart.italic && currentAtEnd.italic
-            "underline" -> currentAtStart.underline && currentAtEnd.underline
-            else -> currentAtStart.strikethrough && currentAtEnd.strikethrough
+            "bold" -> currentSelection.bold
+            "italic" -> currentSelection.italic
+            "underline" -> currentSelection.underline
+            else -> currentSelection.strikethrough
         }
         val updated = buildAnnotatedString {
             append(bodyValue.annotatedString)
@@ -2104,6 +2189,12 @@ private fun NoteEditorScreen(
         SimpleDateFormat("d MMMM HH:mm", Locale("ru")).format(Date(editedAt))
     }
 
+    val toolbarFormat = if (bodyValue.selection.min == bodyValue.selection.max) {
+        typingFormat
+    } else {
+        editorFormatAtSelection(bodyValue.annotatedString, bodyValue.selection)
+    }
+
     Scaffold(
         bottomBar = {
             Surface(
@@ -2116,27 +2207,52 @@ private fun NoteEditorScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Start
                 ) {
-                    IconButton(onClick = { toggleTextFormat("bold") }) {
-                        Text("B", color = if (typingFormat.bold) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    IconButton(
+                        onClick = { toggleTextFormat("bold") },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (toolbarFormat.bold) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    ) {
+                        Text("B", color = if (toolbarFormat.bold) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     }
-                    IconButton(onClick = { toggleTextFormat("italic") }) {
-                        Text("I", color = if (typingFormat.italic) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    IconButton(
+                        onClick = { toggleTextFormat("italic") },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (toolbarFormat.italic) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    ) {
+                        Text("I", color = if (toolbarFormat.italic) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             fontStyle = androidx.compose.ui.text.font.FontStyle.Italic, fontSize = 17.sp)
                     }
-                    IconButton(onClick = { toggleTextFormat("strike") }) {
-                        Text("S", color = if (typingFormat.strikethrough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    IconButton(
+                        onClick = { toggleTextFormat("strike") },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    ) {
+                        Text("S", color = if (toolbarFormat.strikethrough) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             textDecoration = TextDecoration.LineThrough, fontSize = 17.sp)
                     }
-                    IconButton(onClick = { toggleTextFormat("underline") }) {
-                        Text("U", color = if (typingFormat.underline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    IconButton(
+                        onClick = { toggleTextFormat("underline") },
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (toolbarFormat.underline) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    ) {
+                        Text("U", color = if (toolbarFormat.underline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             textDecoration = TextDecoration.Underline, fontSize = 17.sp)
                     }
-                    IconButton(onClick = ::toggleChecklistMode) {
+                    IconButton(
+                        onClick = ::toggleChecklistMode,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (checklistMode) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    ) {
                         Icon(
                             Icons.Default.CheckBoxOutlineBlank,
                             contentDescription = "Переключить строку чек-листа",
-                            tint = if (checklistMode) MaterialTheme.colorScheme.primary
+                            tint = if (checklistMode) MaterialTheme.colorScheme.onPrimaryContainer
                                 else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -2160,7 +2276,7 @@ private fun NoteEditorScreen(
                 textStyle = MaterialTheme.typography.headlineMedium.copy(
                     color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 30.sp,
-                    fontWeight = FontWeight.Normal,
+                    fontWeight = FontWeight.Bold,
                     lineHeight = 38.sp
                 ),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -2172,7 +2288,7 @@ private fun NoteEditorScreen(
                             style = MaterialTheme.typography.headlineMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .65f),
                                 fontSize = 30.sp,
-                                fontWeight = FontWeight.Normal
+                                fontWeight = FontWeight.Bold
                             )
                         )
                         inner()
@@ -2208,12 +2324,14 @@ private fun NoteEditorScreen(
                         val lineStart = editorLineStartAt(bodyValue.text, end)
                         checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
                             bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                        typingFormat = editorFormatAtSelection(bodyValue.annotatedString, TextRange(end))
                     }
             ) {
                 BasicTextField(
                     value = bodyValue,
                     onValueChange = { rawNext ->
-                        val next = normalizeChecklistMarkerDeletion(bodyValue.text, rawNext)
+                        val deletionNormalized = normalizeChecklistMarkerDeletion(bodyValue.text, rawNext)
+                        val next = normalizeEmptyChecklistEnter(bodyValue.text, deletionNormalized)
                         if (next.text == bodyValue.text) {
                             // IME dismissal can send the same characters with styles stripped.
                             // Rebuild paragraph/marker styles from the canonical block model.
@@ -2226,6 +2344,7 @@ private fun NoteEditorScreen(
                             val lineStart = editorLineStartAt(bodyValue.text, cursor)
                             checklistMode = bodyValue.text.startsWith(NOTE_CHECKBOX_EMPTY, lineStart) ||
                                 bodyValue.text.startsWith(NOTE_CHECKBOX_DONE, lineStart)
+                            typingFormat = editorFormatAtSelection(bodyValue.annotatedString, next.selection)
                         } else {
                             val change = findEditorTextChange(bodyValue.text, next.text)
                             // Preserve styles on unchanged text even when the IME
@@ -2347,6 +2466,260 @@ private fun NoteEditorScreen(
                 )
             }
             Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun ContactsScreen(
+    crypto: Crypto,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val repository = remember(crypto) { ContactRepository(context, crypto) }
+    var contacts by remember(crypto) { mutableStateOf<List<PrivateContact>>(emptyList()) }
+    var loaded by remember(crypto) { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteConfirmation by remember { mutableStateOf(false) }
+    var showEditor by remember { mutableStateOf(false) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var contactName by remember { mutableStateOf("") }
+    var contactPhone by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val selectionMode = selectedIds.isNotEmpty()
+
+    suspend fun reload() {
+        contacts = withContext(Dispatchers.IO) { repository.loadAll() }
+        loaded = true
+    }
+
+    LaunchedEffect(crypto) {
+        try {
+            reload()
+        } catch (_: Exception) {
+            loaded = true
+            loadError = "Не удалось открыть зашифрованные контакты. Данные не изменены."
+        }
+    }
+
+    fun openNewContact() {
+        editingId = null
+        contactName = ""
+        contactPhone = ""
+        errorMessage = null
+        showEditor = true
+    }
+
+    fun openContact(contact: PrivateContact) {
+        editingId = contact.id
+        contactName = contact.name
+        contactPhone = contact.phone
+        errorMessage = null
+        showEditor = true
+    }
+
+    fun persistContacts(updated: List<PrivateContact>, onSuccess: () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { repository.saveAll(updated) }
+            }
+            busy = false
+            result.onSuccess {
+                contacts = sortPrivateContacts(updated)
+                onSuccess()
+            }.onFailure {
+                Toast.makeText(context, "Не удалось сохранить контакты.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    if (showEditor) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) showEditor = false },
+            title = { Text(if (editingId == null) "Новый контакт" else "Изменить контакт") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = contactName,
+                        onValueChange = { contactName = it; errorMessage = null },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Имя") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = contactPhone,
+                        onValueChange = { contactPhone = it; errorMessage = null },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Номер телефона") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone)
+                    )
+                    errorMessage?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    val normalized = runCatching { validatePrivateContact(contactName, contactPhone) }
+                    if (normalized.isFailure) {
+                        errorMessage = normalized.exceptionOrNull()?.message ?: "Проверьте имя и номер телефона."
+                    } else {
+                        val (name, phone) = normalized.getOrThrow()
+                        val updated = contacts.filterNot { it.id == editingId } +
+                            PrivateContact(id = editingId ?: java.util.UUID.randomUUID().toString(), name = name, phone = phone)
+                        persistContacts(updated) { showEditor = false }
+                    }
+                }) { Text(if (busy) "Сохранение…" else "Сохранить") }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = { showEditor = false }) { Text("Отмена") }
+            }
+        )
+    }
+
+    if (showDeleteConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmation = false },
+            title = { Text("Удалить выбранные контакты?") },
+            text = { Text("Будет удалено контактов: ${selectedIds.size}. Это действие нельзя отменить.") },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    val updated = contacts.filterNot { it.id in selectedIds }
+                    showDeleteConfirmation = false
+                    persistContacts(updated) { selectedIds = emptySet() }
+                }) { Text("Удалить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmation = false }) { Text("Отмена") }
+            }
+        )
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = {
+                        if (selectionMode) selectedIds = emptySet() else onBack()
+                    }) {
+                        Icon(
+                            if (selectionMode) Icons.Default.Close else Icons.Default.ArrowBack,
+                            contentDescription = if (selectionMode) "Отменить выбор" else "Назад"
+                        )
+                    }
+                },
+                title = {
+                    Text(if (selectionMode) "Выбрано: ${selectedIds.size}" else "Скрытые контакты")
+                },
+                actions = {
+                    if (selectionMode) {
+                        IconButton(onClick = { showDeleteConfirmation = true }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные контакты")
+                        }
+                    } else {
+                        IconButton(onClick = ::openNewContact, enabled = loaded && loadError == null) {
+                            Icon(Icons.Default.Add, contentDescription = "Добавить контакт")
+                        }
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        when {
+            !loaded -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            contacts.isEmpty() -> Column(
+                Modifier.fillMaxSize().padding(padding).padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(Icons.Default.Phone, contentDescription = null, modifier = Modifier.size(42.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    if (loadError == null) "Здесь пока нет контактов" else "Не удалось открыть контакты",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    loadError ?: "Добавленные номера будут храниться только в зашифрованном хранилище Umbra.",
+                    color = if (loadError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (loadError == null) {
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = ::openNewContact) { Text("Добавить контакт") }
+                }
+            }
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(contacts, key = { it.id }) { contact ->
+                    val selected = contact.id in selectedIds
+                    Card(
+                        modifier = Modifier.fillMaxWidth().combinedClickable(
+                            onClick = {
+                                if (selectionMode) {
+                                    selectedIds = if (selected) selectedIds - contact.id else selectedIds + contact.id
+                                } else {
+                                    openContact(contact)
+                                }
+                            },
+                            onLongClick = { selectedIds = selectedIds + contact.id }
+                        ),
+                        colors = if (selected) androidx.compose.material3.CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        ) else androidx.compose.material3.CardDefaults.cardColors()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (selectionMode) {
+                                Checkbox(
+                                    checked = selected,
+                                    onCheckedChange = { checked ->
+                                        selectedIds = if (checked) selectedIds + contact.id else selectedIds - contact.id
+                                    }
+                                )
+                            }
+                            Column(Modifier.weight(1f).padding(start = if (selectionMode) 4.dp else 0.dp)) {
+                                Text(contact.name, style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text(contact.phone, style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", contact.phone, null)))
+                                }.onFailure {
+                                    Toast.makeText(context, "Не удалось открыть набор номера.", Toast.LENGTH_SHORT).show()
+                                }
+                            }) {
+                                Icon(Icons.Default.Phone, contentDescription = "Позвонить: ${contact.name}")
+                            }
+                            IconButton(onClick = {
+                                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                    as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Телефон", contact.phone))
+                                Toast.makeText(context, "Номер скопирован", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Скопировать номер")
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2874,7 +3247,7 @@ private fun SettingsScreen(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
-            Text("Umbra · версия 1.4.27", style = MaterialTheme.typography.labelMedium,
+            Text("Umbra · версия 1.4.28", style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(22.dp))
             Text("Внешний вид", style = MaterialTheme.typography.titleMedium)

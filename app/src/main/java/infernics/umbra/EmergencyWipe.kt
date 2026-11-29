@@ -93,6 +93,7 @@ object EmergencyWipe {
             if (File(context.filesDir, "key.check").exists()) return false
             if (File(context.filesDir, "panic.credential").exists()) return false
             if (File(context.filesDir, "notes").exists()) return false
+            if (File(context.filesDir, ContactRepository.DIRECTORY_NAME).exists()) return false
             if (File(context.filesDir, "file_vault").exists()) return false
             if (File(context.filesDir, HiddenVault.DIRECTORY_NAME).exists()) return false
             if (File(context.filesDir, HiddenVault.METADATA_FILE_NAME).exists()) return false
