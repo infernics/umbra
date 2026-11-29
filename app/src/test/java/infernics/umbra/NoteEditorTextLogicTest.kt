@@ -201,7 +201,7 @@ class NoteEditorTextLogicTest {
         assertEquals(canonical.text, restored.text)
         assertTrue(restored.annotatedString.paragraphStyles.all { it.item.lineHeight == 20.sp })
         assertTrue(restored.annotatedString.paragraphStyles.any {
-            it.item.textIndent?.firstLine == 44.sp && it.item.textIndent?.restLine == 44.sp
+            it.item.textIndent?.firstLine == 54.sp && it.item.textIndent?.restLine == 54.sp
         })
         val markerStart = "Обычная строка\n".length
         assertTrue(restored.annotatedString.spanStyles.any {

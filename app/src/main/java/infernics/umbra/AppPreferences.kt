@@ -27,6 +27,7 @@ object AppPreferences {
     private const val KEY_SCREENSHOT_BLOCKING = "screenshot_blocking"
     private const val KEY_AUTO_LOCK_MINUTES = "auto_lock_minutes"
     private const val KEY_INITIAL_BIOMETRIC_OFFER_PENDING = "initial_biometric_offer_pending"
+    private const val KEY_HIDE_NOTE_PREVIEWS = "hide_note_previews"
 
     internal fun getThemeMode(context: Context): AppThemeMode {
         val prefs = preferences(context)
@@ -113,6 +114,14 @@ object AppPreferences {
                 .putInt(KEY_AUTO_LOCK_MINUTES, settings.autoLockMinutes)
                 .commit()
         ) { "Не удалось восстановить настройки приложения." }
+    }
+
+
+    fun areNotePreviewsHidden(context: Context): Boolean =
+        preferences(context).getBoolean(KEY_HIDE_NOTE_PREVIEWS, false)
+
+    fun setNotePreviewsHidden(context: Context, hidden: Boolean) {
+        preferences(context).edit().putBoolean(KEY_HIDE_NOTE_PREVIEWS, hidden).apply()
     }
 
     fun reset(context: Context) {

@@ -86,7 +86,9 @@ class FileVaultRepository(
             context.cacheDir.listFiles { file ->
                 file.name.startsWith("$cachePrefix-export-") ||
                     file.name.startsWith("$cachePrefix-thumbnail-") ||
-                    file.name.startsWith("$cachePrefix-date-")
+                    file.name.startsWith("$cachePrefix-date-") ||
+                    file.name.startsWith("$cachePrefix-playback-") ||
+                    file.name.startsWith("$cachePrefix-transfer-")
             }?.forEach(::overwriteAndDelete)
             cleanupOrphans()
         }
@@ -225,6 +227,88 @@ class FileVaultRepository(
             originalsDeleted = deleted,
             failedNames = failedNames
         )
+    }
+
+    fun copyFrom(source: FileVaultRepository, sourceId: String): VaultFile = StorageGate.withAccess(generation) {
+        require(source.storageDirectoryName != storageDirectoryName) { "Исходное и целевое хранилища совпадают." }
+        val original = source.readMetadata(sourceId)
+        val newId = UUID.randomUUID().toString()
+        val copied = original.copy(id = newId, addedAt = System.currentTimeMillis())
+        val dataTemp = File(root, "$newId.data.tmp")
+        val metaTemp = File(root, "$newId.meta.tmp")
+        val dataTarget = dataFile(newId)
+        val metaTarget = metadataFile(newId)
+        val pipeInput = java.io.PipedInputStream(64 * 1024)
+        val pipeOutput = java.io.PipedOutputStream(pipeInput)
+        val producerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val producer = Thread({
+            try {
+                source.dataFile(sourceId).inputStream().use { encryptedInput ->
+                    pipeOutput.use { plaintextOutput ->
+                        source.crypto.decryptStream(
+                            encryptedInput, plaintextOutput, Crypto.contextAad("file-data", sourceId)
+                        )
+                    }
+                }
+            } catch (error: Throwable) {
+                producerError.set(error)
+                runCatching { pipeOutput.close() }
+            }
+        }, "Umbra-VaultTransfer").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val size = pipeInput.use { plaintextInput ->
+                FileOutputStream(dataTemp, false).use { encryptedOutput ->
+                    crypto.encryptStream(
+                        DigestInputStream(plaintextInput, digest),
+                        encryptedOutput,
+                        Crypto.contextAad("file-data", newId)
+                    ).also { encryptedOutput.fd.sync() }
+                }
+            }
+            producer.join()
+            producerError.get()?.let { throw IllegalStateException("Не удалось проверить исходный файл.", it) }
+            check(size == copied.sizeBytes) { "Размер копии не совпадает с исходным файлом." }
+            val expectedDigest = digest.digest()
+            try {
+                verifyEncryptedFile(dataTemp, newId, size, expectedDigest)
+                val encryptedMetadata = crypto.encrypt(
+                    metadataJson(copied), Crypto.contextAad("file-metadata", newId)
+                )
+                try {
+                    FileOutputStream(metaTemp, false).use { output ->
+                        output.write(encryptedMetadata)
+                        output.fd.sync()
+                    }
+                } finally {
+                    encryptedMetadata.fill(0)
+                }
+                verifyEncryptedMetadata(metaTemp, copied)
+                commitNewVaultPair(dataTemp, metaTemp, dataTarget, metaTarget)
+                verifyEncryptedFile(dataTarget, newId, size, expectedDigest)
+                verifyEncryptedMetadata(metaTarget, copied)
+                copied
+            } finally {
+                expectedDigest.fill(0)
+            }
+        } catch (error: Exception) {
+            runCatching { pipeInput.close() }
+            runCatching { pipeOutput.close() }
+            producer.interrupt()
+            runCatching { producer.join(1_000L) }
+            overwriteAndDelete(dataTemp)
+            overwriteAndDelete(metaTemp)
+            overwriteAndDelete(dataTarget)
+            overwriteAndDelete(metaTarget)
+            throw error
+        } finally {
+            runCatching { pipeInput.close() }
+            runCatching { pipeOutput.close() }
+        }
     }
 
     fun saveAudioRecording(input: InputStream): VaultFile = StorageGate.withAccess(generation) {
@@ -619,6 +703,35 @@ class FileVaultRepository(
 
 
 
+    fun preparePlaybackFile(id: String): File = StorageGate.withAccess(generation) {
+        val item = readMetadata(id)
+        require(item.isAudioLike()) { "Файл не является аудиозаписью." }
+        migrateLegacyStream(item)
+        val encrypted = dataFile(id)
+        check(encrypted.isFile && encrypted.length() > 0L) { "Аудиофайл не найден." }
+        val temporary = File.createTempFile("$cachePrefix-playback-", ".tmp", context.cacheDir)
+        try {
+            val size = encrypted.inputStream().use { input ->
+                temporary.outputStream().use { output ->
+                    crypto.decryptStream(input, output, Crypto.contextAad("file-data", id)).also {
+                        output.fd.sync()
+                    }
+                }
+            }
+            check(size == item.sizeBytes && temporary.length() == item.sizeBytes) {
+                "Проверка аудиофайла не пройдена."
+            }
+            temporary
+        } catch (error: Exception) {
+            overwriteAndDelete(temporary)
+            throw error
+        }
+    }
+
+    fun deletePlaybackFile(file: File) {
+        overwriteAndDelete(file)
+    }
+
     fun loadThumbnail(id: String, maxDimension: Int = 420): Bitmap? = StorageGate.withAccess(generation) {
         require(maxDimension in 64..2048) { "Invalid thumbnail dimension" }
         var temporaryPlaintext: File? = null
@@ -936,8 +1049,8 @@ class FileVaultRepository(
         
         fun cleanupAbandonedTemporaryFiles(context: Context) {
             val prefixes = listOf(
-                "umbra-export-", "umbra-thumbnail-", "umbra-date-", "umbra-migration-",
-                "media-export-", "media-thumbnail-", "media-date-", "media-migration-"
+                "umbra-export-", "umbra-thumbnail-", "umbra-date-", "umbra-migration-", "umbra-playback-", "umbra-transfer-",
+                "media-export-", "media-thumbnail-", "media-date-", "media-migration-", "media-playback-", "media-transfer-"
             )
             context.cacheDir.listFiles { file -> prefixes.any { prefix -> file.name.startsWith(prefix) } }
                 ?.forEach(::overwriteAndDeleteTemporary)
@@ -969,4 +1082,11 @@ class FileVaultRepository(
             file.delete()
         }
     }
+}
+
+
+internal fun VaultFile.isAudioLike(): Boolean {
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return mimeType.lowercase(Locale.ROOT).startsWith("audio/") ||
+        extension in setOf("mp3", "aac", "m4a", "wav", "ogg", "oga", "opus", "flac", "amr", "3gp")
 }

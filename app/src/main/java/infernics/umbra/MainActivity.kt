@@ -19,6 +19,7 @@ import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import android.media.MediaPlayer
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -65,6 +66,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -90,7 +95,6 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -120,8 +124,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.platform.ViewConfiguration
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -937,7 +939,8 @@ private fun MainScreen(
                 },
                 onLock = onLock,
                 onOpenCamera = { cameraVisible = true },
-                storageDirectoryName = HiddenVault.DIRECTORY_NAME
+                storageDirectoryName = HiddenVault.DIRECTORY_NAME,
+                mainCrypto = crypto
             )
         }
         return
@@ -957,14 +960,7 @@ private fun MainScreen(
             onOpenFiles = { page = MainPage.FILES },
             onOpenSettings = { page = MainPage.SETTINGS },
             onOpenCamera = { cameraVisible = true },
-            onLock = onLock,
-            onHiddenVaultRequest = {
-                if (hiddenVaultConfigured) {
-                    hiddenPassword = ""
-                    hiddenPasswordError = null
-                    showHiddenUnlock = true
-                }
-            }
+            onLock = onLock
         )
         MainPage.CONTACTS -> FileVaultScreen(
             activity = activity,
@@ -999,6 +995,13 @@ private fun MainScreen(
             onPanicPasswordConfiguredChange = onPanicPasswordConfiguredChange,
             onHiddenVaultConfiguredChange = onHiddenVaultConfiguredChange,
             onBiometricChange = onBiometricChange,
+            onHiddenVaultRequest = {
+                if (hiddenVaultConfigured) {
+                    hiddenPassword = ""
+                    hiddenPasswordError = null
+                    showHiddenUnlock = true
+                }
+            },
             onBack = { page = MainPage.NOTES }
         )
     }
@@ -1011,8 +1014,7 @@ private fun NotesHomeScreen(
     onOpenFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCamera: () -> Unit,
-    onLock: () -> Unit,
-    onHiddenVaultRequest: () -> Unit
+    onLock: () -> Unit
 ) {
     val context = LocalContext.current
     val repository = remember(crypto) { NoteRepository(context, crypto) }
@@ -1096,8 +1098,7 @@ private fun NotesHomeScreen(
             onOpenFiles = onOpenFiles,
             onOpenSettings = onOpenSettings,
             onOpenCamera = onOpenCamera,
-            onLock = onLock,
-            onHiddenVaultRequest = onHiddenVaultRequest
+            onLock = onLock
         )
     }
 }
@@ -1116,10 +1117,10 @@ private fun NotesListScreen(
     onOpenFiles: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenCamera: () -> Unit,
-    onLock: () -> Unit,
-    onHiddenVaultRequest: () -> Unit
+    onLock: () -> Unit
 ) {
     val context = LocalContext.current
+    var hideNotePreviews by remember { mutableStateOf(AppPreferences.areNotePreviewsHidden(context)) }
     val audioRecording by AudioRecordingService.isRecording.collectAsState()
     val listState = rememberLazyListState()
     var draggedId by remember { mutableStateOf<String?>(null) }
@@ -1129,7 +1130,6 @@ private fun NotesListScreen(
     val selectionMode = selectedNoteIds.isNotEmpty()
     val reorderCallback by rememberUpdatedState(onReorder)
     val lockCallback by rememberUpdatedState(onLock)
-    val hiddenVaultCallback by rememberUpdatedState(onHiddenVaultRequest)
 
     if (confirmDeleteSelection) {
         AlertDialog(
@@ -1180,6 +1180,15 @@ private fun NotesListScreen(
                             Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные заметки")
                         }
                     } else {
+                        IconButton(onClick = {
+                            hideNotePreviews = !hideNotePreviews
+                            AppPreferences.setNotePreviewsHidden(context, hideNotePreviews)
+                        }) {
+                            Icon(
+                                if (hideNotePreviews) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                contentDescription = if (hideNotePreviews) "Показать текст заметок" else "Скрыть текст заметок"
+                            )
+                        }
                         IconButton(onClick = onOpenContacts) {
                             Icon(Icons.Default.Phone, contentDescription = "Контакты", modifier = Modifier.size(24.dp))
                         }
@@ -1189,28 +1198,8 @@ private fun NotesListScreen(
                         IconButton(onClick = onOpenSettings) {
                             Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
                         }
-                        val baseViewConfiguration = LocalViewConfiguration.current
-                        val fiveSecondViewConfiguration = remember(baseViewConfiguration) {
-                            object : ViewConfiguration by baseViewConfiguration {
-                                override val longPressTimeoutMillis: Long = 5_000L
-                            }
-                        }
-                        CompositionLocalProvider(
-                            LocalViewConfiguration provides fiveSecondViewConfiguration
-                        ) {
-                            Icon(
-                                Icons.Default.Lock,
-                                contentDescription = "Заблокировать",
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .pointerInput(Unit) {
-                                        detectTapGestures(
-                                            onTap = { lockCallback() },
-                                            onLongPress = { hiddenVaultCallback() }
-                                        )
-                                    }
-                                    .padding(12.dp)
-                            )
+                        IconButton(onClick = { lockCallback() }) {
+                            Icon(Icons.Default.Lock, contentDescription = "Заблокировать")
                         }
                     }
                 }
@@ -1305,7 +1294,7 @@ private fun NotesListScreen(
                                         .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
                                     Text(
-                                        note.title.ifBlank { "Без названия" },
+                                        if (hideNotePreviews) "••••••••" else note.title.ifBlank { "Без названия" },
                                         style = MaterialTheme.typography.titleMedium
                                     )
                                     val preview = note.blocks
@@ -1315,7 +1304,7 @@ private fun NotesListScreen(
                                         .filter { it.isNotBlank() }
                                         .joinToString(" · ")
                                         .ifBlank { note.body.trim() }
-                                    if (preview.isNotBlank()) {
+                                    if (preview.isNotBlank() && !hideNotePreviews) {
                                         Spacer(Modifier.height(5.dp))
                                         Text(preview, maxLines = 2,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1439,10 +1428,9 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-// The marker uses an invisible Unicode sentinel plus two em spaces. The custom rounded checkbox is drawn above the text field; keeping
-// the sentinel glyph invisible means an IME style refresh can never expose a
-// fallback-font square underneath the real checkbox. The spaces reserve the
-// checkbox hit area and a small gap before the first typed character.
+// An invisible Unicode sentinel identifies each checklist row without exposing
+// a fallback-font glyph. Paragraph indentation reserves the checkbox column for
+// both the first line and every wrapped continuation line.
 internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u200B\u200B"
 internal const val NOTE_CHECKBOX_DONE = "\u200C\u200B\u200B"
 internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
@@ -1691,7 +1679,7 @@ internal fun buildEditorBody(
                 ParagraphStyle(
                     lineHeight = 20.sp,
                     textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
-                        TextIndent(firstLine = 44.sp, restLine = 44.sp)
+                        TextIndent(firstLine = 54.sp, restLine = 54.sp)
                     } else {
                         TextIndent(firstLine = 0.sp, restLine = 0.sp)
                     }
@@ -2816,10 +2804,14 @@ private fun SettingsScreen(
     onPanicPasswordConfiguredChange: (Boolean) -> Unit,
     onHiddenVaultConfiguredChange: (Boolean) -> Unit,
     onBiometricChange: (Boolean, (String) -> Unit) -> Unit,
+    onHiddenVaultRequest: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var versionTapCount by remember { mutableStateOf(0) }
+    var lastVersionTapAt by remember { mutableStateOf(0L) }
+    val hiddenVaultRequest by rememberUpdatedState(onHiddenVaultRequest)
     val biometricStatus = remember { BiometricVault.canAuthenticate(context) }
     var message by remember { mutableStateOf<String?>(null) }
     var panicConfigured by remember(panicPasswordConfigured) { mutableStateOf(panicPasswordConfigured) }
@@ -3319,8 +3311,22 @@ private fun SettingsScreen(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
-            Text("Umbra · версия 1.4.29", style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "Umbra · версия 1.4.31",
+                modifier = Modifier.pointerInput(Unit) {
+                    detectTapGestures(onTap = {
+                        val now = SystemClock.elapsedRealtime()
+                        versionTapCount = if (now - lastVersionTapAt <= 1_500L) versionTapCount + 1 else 1
+                        lastVersionTapAt = now
+                        if (versionTapCount >= 5) {
+                            versionTapCount = 0
+                            hiddenVaultRequest()
+                        }
+                    })
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Spacer(Modifier.height(22.dp))
             Text("Внешний вид", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
@@ -3601,7 +3607,8 @@ private fun FileVaultScreen(
     onLock: () -> Unit,
     onOpenCamera: () -> Unit,
     storageDirectoryName: String = "file_vault",
-    initialTab: Int = 0
+    initialTab: Int = 0,
+    mainCrypto: Crypto? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -3609,7 +3616,18 @@ private fun FileVaultScreen(
     val repository = remember(crypto, storageDirectoryName) {
         FileVaultRepository(context, crypto, storageDirectoryName)
     }
+    val mainRepository = remember(mainCrypto) {
+        mainCrypto?.let { FileVaultRepository(context, it, "file_vault") }
+    }
     var files by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
+    var showAddSourceDialog by remember { mutableStateOf(false) }
+    var showMainVaultPicker by remember { mutableStateOf(false) }
+    var mainVaultFiles by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
+    var selectedMainVaultIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var playingFileId by remember { mutableStateOf<String?>(null) }
+    var playbackPaused by remember { mutableStateOf(false) }
+    var playbackPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var playbackTempFile by remember { mutableStateOf<java.io.File?>(null) }
     var loading by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -3652,6 +3670,89 @@ private fun FileVaultScreen(
         selectedIds = selectedIds.intersect(files.map { it.id }.toSet())
         if (files.isEmpty()) selectionMode = false
         loading = false
+    }
+
+    fun stopPlayback() {
+        runCatching { playbackPlayer?.stop() }
+        runCatching { playbackPlayer?.release() }
+        playbackPlayer = null
+        playbackTempFile?.let { file ->
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { repository.deletePlaybackFile(file) }
+            }
+        }
+        playbackTempFile = null
+        playingFileId = null
+        playbackPaused = false
+    }
+
+    fun togglePlayback(item: VaultFile) {
+        if (!item.isAudioLike()) return
+        if (playingFileId == item.id) {
+            val player = playbackPlayer
+            if (player?.isPlaying == true) {
+                player.pause()
+                playbackPaused = true
+            } else {
+                runCatching { player?.start() }
+                playbackPaused = false
+            }
+            return
+        }
+        stopPlayback()
+        busy = true
+        scope.launch {
+            var prepared: java.io.File? = null
+            var player: MediaPlayer? = null
+            try {
+                val playbackFile = withContext(Dispatchers.IO) {
+                    repository.preparePlaybackFile(item.id)
+                }
+                prepared = playbackFile
+                val localPlayer = MediaPlayer()
+                player = localPlayer
+                localPlayer.setDataSource(playbackFile.absolutePath)
+                localPlayer.setOnCompletionListener {
+                    runCatching { it.release() }
+                    playbackPlayer = null
+                    playbackTempFile?.let { file ->
+                        scope.launch(Dispatchers.IO) { runCatching { repository.deletePlaybackFile(file) } }
+                    }
+                    playbackTempFile = null
+                    playingFileId = null
+                    playbackPaused = false
+                }
+                localPlayer.setOnErrorListener { failedPlayer, _, _ ->
+                    runCatching { failedPlayer.release() }
+                    playbackPlayer = null
+                    playbackTempFile?.let { file ->
+                        scope.launch(Dispatchers.IO) { runCatching { repository.deletePlaybackFile(file) } }
+                    }
+                    playbackTempFile = null
+                    playingFileId = null
+                    playbackPaused = false
+                    true
+                }
+                withContext(Dispatchers.IO) { localPlayer.prepare() }
+                localPlayer.start()
+                playbackPlayer = localPlayer
+                playbackTempFile = playbackFile
+                playingFileId = item.id
+                playbackPaused = false
+            } catch (error: Exception) {
+                runCatching { player?.release() }
+                prepared?.let { file ->
+                    withContext(Dispatchers.IO) { runCatching { repository.deletePlaybackFile(file) } }
+                }
+                message = "Не удалось воспроизвести аудио: ${error.message ?: "ошибка декодирования"}"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    DisposableEffect(repository) {
+        onDispose { stopPlayback() }
     }
 
     fun toggleSelection(id: String) {
@@ -3784,6 +3885,120 @@ private fun FileVaultScreen(
     }
 
     
+
+    if (showAddSourceDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddSourceDialog = false },
+            title = { Text("Добавить в секретное хранилище") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Выберите источник файлов и фотографий.")
+                    TextButton(onClick = {
+                        showAddSourceDialog = false
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                        }
+                        activity.allowTemporarySystemUi = true
+                        activity.preserveSessionOnTemporaryUiReturn = true
+                        importLauncher.launch(intent)
+                    }) { Text("Из памяти устройства") }
+                    TextButton(onClick = {
+                        showAddSourceDialog = false
+                        val source = mainRepository
+                        if (source == null) {
+                            message = "Обычное хранилище сейчас недоступно."
+                        } else {
+                            busy = true
+                            scope.launch {
+                                mainVaultFiles = withContext(Dispatchers.IO) { source.loadAll() }
+                                selectedMainVaultIds = emptySet()
+                                showMainVaultPicker = true
+                                busy = false
+                            }
+                        }
+                    }) { Text("Из обычного хранилища") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showAddSourceDialog = false }) { Text("Отмена") } }
+        )
+    }
+
+    if (showMainVaultPicker) {
+        AlertDialog(
+            onDismissRequest = { showMainVaultPicker = false; selectedMainVaultIds = emptySet() },
+            title = { Text("Обычное хранилище") },
+            text = {
+                if (mainVaultFiles.isEmpty()) {
+                    Text("В обычном хранилище пока нет файлов.")
+                } else {
+                    Column(
+                        Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        mainVaultFiles.forEach { sourceItem ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    selectedMainVaultIds = if (sourceItem.id in selectedMainVaultIds)
+                                        selectedMainVaultIds - sourceItem.id else selectedMainVaultIds + sourceItem.id
+                                }.padding(vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = sourceItem.id in selectedMainVaultIds,
+                                    onCheckedChange = { checked ->
+                                        selectedMainVaultIds = if (checked) selectedMainVaultIds + sourceItem.id
+                                            else selectedMainVaultIds - sourceItem.id
+                                    }
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(sourceItem.name, maxLines = 2)
+                                    Text(formatBytes(sourceItem.sizeBytes), style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = selectedMainVaultIds.isNotEmpty() && !busy,
+                    onClick = {
+                        val source = mainRepository ?: return@TextButton
+                        val ids = selectedMainVaultIds.toList()
+                        busy = true
+                        showMainVaultPicker = false
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                ids.mapNotNull { id ->
+                                    runCatching { repository.copyFrom(source, id) }.exceptionOrNull()?.let { id to it }
+                                }
+                            }
+                            reload()
+                            busy = false
+                            selectedMainVaultIds = emptySet()
+                            message = if (result.isEmpty()) {
+                                "Скопировано в секретное хранилище: ${ids.size}. Оригиналы в обычном хранилище сохранены."
+                            } else {
+                                "Скопировано: ${ids.size - result.size} из ${ids.size}. Ошибки: ${result.size}. Оригиналы сохранены."
+                            }
+                        }
+                    }
+                ) { Text("Копировать (${selectedMainVaultIds.size})") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMainVaultPicker = false; selectedMainVaultIds = emptySet() }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
 
     if (deleteTarget != null) {
         val item = deleteTarget!!
@@ -3942,19 +4157,23 @@ private fun FileVaultScreen(
                 )
                 if (selectedTab != 2) FloatingActionButton(
                     onClick = {
-                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                            addFlags(
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                            )
+                        if (storageDirectoryName == HiddenVault.DIRECTORY_NAME) {
+                            showAddSourceDialog = true
+                        } else {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                addFlags(
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                                )
+                            }
+                            activity.allowTemporarySystemUi = true
+                            activity.preserveSessionOnTemporaryUiReturn = true
+                            importLauncher.launch(intent)
                         }
-                        activity.allowTemporarySystemUi = true
-                        activity.preserveSessionOnTemporaryUiReturn = true
-                        importLauncher.launch(intent)
                     }
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Добавить файл")
@@ -4114,7 +4333,9 @@ private fun FileVaultScreen(
                             onToggleSelection = { toggleSelection(item.id) },
                             onLongSelect = { toggleSelection(item.id) },
                             onExport = { requestExport(item) },
-                            onDelete = { deleteTarget = item }
+                            onDelete = { deleteTarget = item },
+                            onPlay = { togglePlayback(item) },
+                            isPlaying = playingFileId == item.id && !playbackPaused
                         )
                     }
                 }
@@ -4204,7 +4425,9 @@ private fun VaultDocumentRow(
     onToggleSelection: () -> Unit,
     onLongSelect: () -> Unit,
     onExport: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onPlay: () -> Unit,
+    isPlaying: Boolean
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().combinedClickable(
@@ -4239,6 +4462,14 @@ private fun VaultDocumentRow(
                 )
             }
             if (!selectionMode) {
+                if (item.isAudioLike()) {
+                    IconButton(onClick = onPlay) {
+                        Icon(
+                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (isPlaying) "Приостановить воспроизведение" else "Воспроизвести аудио"
+                        )
+                    }
+                }
                 IconButton(onClick = onExport) {
                     Icon(Icons.Default.SaveAlt, contentDescription = "Экспортировать файл")
                 }
