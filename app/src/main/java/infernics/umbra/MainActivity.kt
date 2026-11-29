@@ -2651,7 +2651,7 @@ private fun ContactsScreen(
         },
         floatingActionButton = {
             if (embedded && !selectionMode) {
-                FloatingActionButton(onClick = ::openNewContact, enabled = loaded && loadError == null) {
+                FloatingActionButton(onClick = { if (loaded && loadError == null) openNewContact() }) {
                     Icon(Icons.Default.Add, contentDescription = "Добавить контакт")
                 }
             }
