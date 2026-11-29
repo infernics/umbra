@@ -1949,7 +1949,7 @@ internal fun normalizeChecklistMarkerDeletion(
         // The entire marker was removed. If this was an empty checklist row,
         // remove the row separator as well so Backspace joins the neighbouring
         // paragraphs instead of leaving an empty line behind.
-        val oldLineEnd = previousText.indexOf('\\n', markerEnd)
+        val oldLineEnd = previousText.indexOf('\n', markerEnd)
             .let { if (it < 0) previousText.length else it }
         if (oldLineEnd != markerEnd) return incoming
 
@@ -1958,14 +1958,14 @@ internal fun normalizeChecklistMarkerDeletion(
             change.start.coerceIn(0, incoming.text.length)
         )
         val hasPreviousSeparator =
-            newLineStart > 0 && incoming.text.getOrNull(newLineStart - 1) == '\\n'
+            newLineStart > 0 && incoming.text.getOrNull(newLineStart - 1) == '\n'
         val removeStart = if (hasPreviousSeparator) newLineStart - 1 else newLineStart
         // When joining with a previous row, keep the following newline so
         // "Before\\n\\nAfter" becomes "Before\\nAfter".
         // For a first row, remove its following newline instead.
         val removeEnd = if (hasPreviousSeparator) {
             removeStart + 1
-        } else if (incoming.text.getOrNull(newLineStart) == '\\n') {
+        } else if (incoming.text.getOrNull(newLineStart) == '\n') {
             newLineStart + 1
         } else {
             newLineStart
