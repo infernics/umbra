@@ -1029,6 +1029,7 @@ private fun NotesHomeScreen(
     var pendingPinNote by remember { mutableStateOf<Note?>(null) }
     var notePinInput by remember { mutableStateOf("") }
     var notePinError by remember { mutableStateOf<String?>(null) }
+    var notePinBusy by remember { mutableStateOf(false) }
 
     suspend fun reload() {
         notes = withContext(Dispatchers.IO) { repository.loadAll() }
@@ -1037,40 +1038,85 @@ private fun NotesHomeScreen(
     LaunchedEffect(crypto) { reload() }
 
     if (pendingPinNote != null) AlertDialog(
-        onDismissRequest = { pendingPinNote = null; notePinInput = ""; notePinError = null },
+        onDismissRequest = {
+            if (!notePinBusy) {
+                pendingPinNote = null
+                notePinInput = ""
+                notePinError = null
+            }
+        },
         title = { Text("Защищённая заметка") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Введите PIN для чтения заметки.")
                 OutlinedTextField(
                     value = notePinInput,
-                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinInput = it },
+                    onValueChange = { value ->
+                        if (!notePinBusy && value.length <= 10 && value.all { c -> c in '0'..'9' }) {
+                            notePinInput = value
+                            notePinError = null
+                        }
+                    },
+                    enabled = !notePinBusy,
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     label = { Text("PIN") }
                 )
+                if (notePinBusy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Проверка PIN…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (notePinError != null) Text(notePinError!!, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val candidate = pendingPinNote ?: return@TextButton
-                val salt = candidate.pinSalt
-                val hash = candidate.pinHash
-                if (salt != null && hash != null && PinCode.verify(notePinInput, salt, hash)) {
-                    editing = candidate
-                    editingIsNew = false
-                    pendingPinNote = null
-                    notePinInput = ""
-                    notePinError = null
-                } else {
-                    notePinInput = ""
-                    notePinError = "Неверный PIN."
+            TextButton(
+                enabled = !notePinBusy && notePinInput.length in 4..10,
+                onClick = {
+                    val candidate = pendingPinNote ?: return@TextButton
+                    val salt = candidate.pinSalt
+                    val hash = candidate.pinHash
+                    if (salt == null || hash == null) {
+                        notePinInput = ""
+                        notePinError = "Не удалось проверить PIN этой заметки."
+                    } else {
+                        val enteredPin = notePinInput
+                        notePinInput = ""
+                        notePinError = null
+                        notePinBusy = true
+                        scope.launch {
+                            val valid = withContext(Dispatchers.Default) {
+                                PinCode.verify(enteredPin, salt, hash)
+                            }
+                            if (pendingPinNote?.id == candidate.id) {
+                                if (valid) {
+                                    editing = candidate
+                                    editingIsNew = false
+                                    pendingPinNote = null
+                                    notePinError = null
+                                } else {
+                                    notePinError = "Неверный PIN."
+                                }
+                            }
+                            notePinBusy = false
+                        }
+                    }
                 }
-            }) { Text("Открыть") }
+            ) {
+                if (notePinBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Text("Открыть")
+            }
         },
-        dismissButton = { TextButton(onClick = { pendingPinNote = null; notePinInput = "" }) { Text("Отмена") } }
+        dismissButton = {
+            TextButton(
+                enabled = !notePinBusy,
+                onClick = { pendingPinNote = null; notePinInput = ""; notePinError = null }
+            ) { Text("Отмена") }
+        }
     )
 
     val current = editing
@@ -2211,6 +2257,8 @@ private fun NoteEditorScreen(
     var notePinFirst by remember(note.id) { mutableStateOf("") }
     var notePinSecond by remember(note.id) { mutableStateOf("") }
     var notePinDialogError by remember(note.id) { mutableStateOf<String?>(null) }
+    var notePinBusy by remember(note.id) { mutableStateOf(false) }
+    val pinScope = rememberCoroutineScope()
     var showColorMenu by remember(note.id) { mutableStateOf(false) }
     var showTextColorMenu by remember(note.id) { mutableStateOf(false) }
     val checkedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2545,41 +2593,89 @@ private fun NoteEditorScreen(
     }
 
     if (showNotePinDialog) AlertDialog(
-        onDismissRequest = { showNotePinDialog = false; notePinFirst = ""; notePinSecond = "" },
+        onDismissRequest = {
+            if (!notePinBusy) {
+                showNotePinDialog = false
+                notePinFirst = ""
+                notePinSecond = ""
+            }
+        },
         title = { Text(if (notePinHash == null) "Защитить заметку PIN-кодом" else "Изменить PIN заметки") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("PIN состоит только из 4–10 цифр. Он не шифрует заметку, а ограничивает её открытие.")
-                OutlinedTextField(value = notePinFirst, onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinFirst = it },
-                    label = { Text("Новый PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
-                OutlinedTextField(value = notePinSecond, onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinSecond = it },
-                    label = { Text("Повторите PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                Text("Используйте от 4 до 10 цифр.")
+                OutlinedTextField(
+                    value = notePinFirst,
+                    onValueChange = { if (!notePinBusy && it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinFirst = it },
+                    enabled = !notePinBusy,
+                    label = { Text("Новый PIN") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+                OutlinedTextField(
+                    value = notePinSecond,
+                    onValueChange = { if (!notePinBusy && it.length <= 10 && it.all { c -> c in '0'..'9' }) notePinSecond = it },
+                    enabled = !notePinBusy,
+                    label = { Text("Повторите PIN") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
+                )
+                if (notePinBusy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Сохранение PIN…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (notePinDialogError != null) Text(notePinDialogError!!, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                if (!PinCode.validate(notePinFirst)) notePinDialogError = "PIN должен содержать от 4 до 10 цифр."
-                else if (notePinFirst != notePinSecond) notePinDialogError = "PIN-коды не совпадают."
-                else {
-                    val verifier = PinCode.create(notePinFirst)
-                    notePinSalt = verifier.saltHex
-                    notePinHash = verifier.hashHex
-                    notePinFirst = ""; notePinSecond = ""
-                    showNotePinDialog = false
-                    markDirty()
+            TextButton(
+                enabled = !notePinBusy,
+                onClick = {
+                    if (!PinCode.validate(notePinFirst)) {
+                        notePinDialogError = "PIN должен содержать от 4 до 10 цифр."
+                    } else if (notePinFirst != notePinSecond) {
+                        notePinDialogError = "PIN-коды не совпадают."
+                    } else {
+                        val enteredPin = notePinFirst
+                        notePinBusy = true
+                        notePinDialogError = null
+                        pinScope.launch {
+                            val verifier = withContext(Dispatchers.Default) { PinCode.create(enteredPin) }
+                            notePinSalt = verifier.saltHex
+                            notePinHash = verifier.hashHex
+                            notePinFirst = ""
+                            notePinSecond = ""
+                            notePinBusy = false
+                            showNotePinDialog = false
+                            markDirty()
+                        }
+                    }
                 }
-            }) { Text("Сохранить") }
+            ) {
+                if (notePinBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Text("Сохранить")
+            }
         },
         dismissButton = {
             Row {
-                if (notePinHash != null) TextButton(onClick = {
-                    notePinSalt = null; notePinHash = null; notePinFirst = ""; notePinSecond = ""
-                    showNotePinDialog = false; markDirty()
-                }) { Text("Снять PIN") }
-                TextButton(onClick = { showNotePinDialog = false; notePinFirst = ""; notePinSecond = "" }) { Text("Отмена") }
+                if (notePinHash != null) TextButton(
+                    enabled = !notePinBusy,
+                    onClick = {
+                        notePinSalt = null
+                        notePinHash = null
+                        notePinFirst = ""
+                        notePinSecond = ""
+                        showNotePinDialog = false
+                        markDirty()
+                    }
+                ) { Text("Снять PIN") }
+                TextButton(
+                    enabled = !notePinBusy,
+                    onClick = { showNotePinDialog = false; notePinFirst = ""; notePinSecond = "" }
+                ) { Text("Отмена") }
             }
         }
     )
@@ -2701,36 +2797,42 @@ private fun NoteEditorScreen(
                                     modifier = Modifier.padding(end = 8.dp, top = 0.dp)
                                 )
                             }
-                            BasicTextField(
-                                value = value,
-                                onValueChange = { updateTextFromIme(block, it) },
+                            Box(
                                 modifier = Modifier.weight(1f).fillMaxWidth()
-                                    .focusRequester(requester)
-                                    .onPreviewKeyEvent { event ->
-                                        event.type == KeyEventType.KeyDown &&
-                                            event.key == Key.Backspace &&
-                                            value.selection.start == 0 && value.selection.end == 0 &&
-                                            mergeWithPreviousBlock(block)
-                                    }
-                                    .onFocusChanged { state ->
-                                        if (state.isFocused) activeBlockId = block.id
-                                    },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = if (block.checked) checkedTextColor else MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 18.sp,
-                                    lineHeight = 24.sp
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
-                                decorationBox = { inner ->
-                                    Box(Modifier.fillMaxWidth()) {
-                                        if (value.text.isEmpty() && block.type == DocumentBlockType.PARAGRAPH && blocks.size == 1) {
-                                            Text("Текст заметки", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 24.sp))
+                                    .then(if (block.type == DocumentBlockType.CHECKLIST) Modifier.heightIn(min = 36.dp) else Modifier),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                BasicTextField(
+                                    value = value,
+                                    onValueChange = { updateTextFromIme(block, it) },
+                                    modifier = Modifier.fillMaxWidth()
+                                        .focusRequester(requester)
+                                        .onPreviewKeyEvent { event ->
+                                            event.type == KeyEventType.KeyDown &&
+                                                event.key == Key.Backspace &&
+                                                value.selection.start == 0 && value.selection.end == 0 &&
+                                                mergeWithPreviousBlock(block)
                                         }
-                                        inner()
+                                        .onFocusChanged { state ->
+                                            if (state.isFocused) activeBlockId = block.id
+                                        },
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        color = if (block.checked) checkedTextColor else MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 18.sp,
+                                        lineHeight = 24.sp
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Default),
+                                    decorationBox = { inner ->
+                                        Box(Modifier.fillMaxWidth()) {
+                                            if (value.text.isEmpty() && block.type == DocumentBlockType.PARAGRAPH && blocks.size == 1) {
+                                                Text("Текст заметки", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .55f), style = MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 24.sp))
+                                            }
+                                            inner()
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
@@ -3036,74 +3138,141 @@ private fun ContactsScreen(
 @Composable
 private fun StoragePinSettings() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var verifier by remember { mutableStateOf(AppPreferences.storagePinVerifier(context)) }
     var showDialog by remember { mutableStateOf(false) }
     var oldPin by remember { mutableStateOf("") }
     var newPin by remember { mutableStateOf("") }
     var repeatPin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
 
-    TextButton(onClick = {
-        oldPin = ""; newPin = ""; repeatPin = ""; error = null; showDialog = true
-    }) {
-        Text(if (verifier == null) "Установить PIN хранилища" else "Изменить или отключить PIN хранилища")
+    SettingRow(
+        title = "PIN хранилища",
+        subtitle = if (verifier == null) {
+            "Защита контактов, файлов и фотографий не настроена."
+        } else {
+            "Защита контактов, файлов и фотографий включена."
+        }
+    ) {
+        TextButton(onClick = {
+            oldPin = ""
+            newPin = ""
+            repeatPin = ""
+            error = null
+            showDialog = true
+        }) { Text("Настроить") }
     }
-    Text(
-        if (verifier == null) "Защищает обычные разделы: контакты, файлы и фотографии. Секретное хранилище не затрагивается."
-        else "PIN запрашивается при входе в обычные разделы. Секретное хранилище им не затрагивается.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
+
     if (showDialog) AlertDialog(
-        onDismissRequest = { showDialog = false },
+        onDismissRequest = {
+            if (!busy) {
+                showDialog = false
+                oldPin = ""
+                newPin = ""
+                repeatPin = ""
+            }
+        },
         title = { Text(if (verifier == null) "Установить PIN" else "Настроить PIN хранилища") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (verifier != null) OutlinedTextField(
                     value = oldPin,
-                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) oldPin = it },
-                    label = { Text("Старый PIN") }, singleLine = true,
+                    onValueChange = { if (!busy && it.length <= 10 && it.all { c -> c in '0'..'9' }) oldPin = it },
+                    enabled = !busy,
+                    label = { Text("Старый PIN") },
+                    singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
                 )
                 OutlinedTextField(
                     value = newPin,
-                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) newPin = it },
-                    label = { Text("Новый PIN (4–10 цифр; пусто — отключить)") }, singleLine = true,
+                    onValueChange = { if (!busy && it.length <= 10 && it.all { c -> c in '0'..'9' }) newPin = it },
+                    enabled = !busy,
+                    label = { Text("Новый PIN (4–10 цифр; пусто — отключить)") },
+                    singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
                 )
                 if (newPin.isNotEmpty()) OutlinedTextField(
                     value = repeatPin,
-                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) repeatPin = it },
-                    label = { Text("Повторите новый PIN") }, singleLine = true,
+                    onValueChange = { if (!busy && it.length <= 10 && it.all { c -> c in '0'..'9' }) repeatPin = it },
+                    enabled = !busy,
+                    label = { Text("Повторите новый PIN") },
+                    singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword)
                 )
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Проверка PIN…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val current = verifier
-                if (current != null && !PinCode.verify(oldPin, current.saltHex, current.hashHex)) {
-                    error = "Старый PIN введён неверно."
-                    oldPin = ""
-                } else if (newPin.isEmpty()) {
-                    AppPreferences.setStoragePin(context, null)
-                    verifier = null
-                    showDialog = false
-                } else if (!PinCode.validate(newPin)) error = "PIN должен содержать от 4 до 10 цифр."
-                else if (newPin != repeatPin) error = "PIN-коды не совпадают."
-                else {
-                    val created = PinCode.create(newPin)
-                    AppPreferences.setStoragePin(context, created)
-                    verifier = created
-                    showDialog = false
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    val current = verifier
+                    val oldPinValue = oldPin
+                    val newPinValue = newPin
+                    val repeatPinValue = repeatPin
+
+                    if (current != null && !PinCode.validate(oldPinValue)) {
+                        error = "Введите старый PIN."
+                    } else if (current == null && newPinValue.isEmpty()) {
+                        error = "Введите новый PIN."
+                    } else if (newPinValue.isNotEmpty() && !PinCode.validate(newPinValue)) {
+                        error = "PIN должен содержать от 4 до 10 цифр."
+                    } else if (newPinValue.isNotEmpty() && newPinValue != repeatPinValue) {
+                        error = "PIN-коды не совпадают."
+                    } else {
+                        error = null
+                        busy = true
+                        scope.launch {
+                            try {
+                                val oldPinValid = if (current != null) {
+                                    withContext(Dispatchers.Default) {
+                                        PinCode.verify(oldPinValue, current.saltHex, current.hashHex)
+                                    }
+                                } else true
+
+                                if (!oldPinValid) {
+                                    error = "Старый PIN введён неверно."
+                                    oldPin = ""
+                                } else if (newPinValue.isEmpty()) {
+                                    AppPreferences.setStoragePin(context, null)
+                                    verifier = null
+                                    showDialog = false
+                                } else {
+                                    val created = withContext(Dispatchers.Default) {
+                                        PinCode.create(newPinValue)
+                                    }
+                                    AppPreferences.setStoragePin(context, created)
+                                    verifier = created
+                                    showDialog = false
+                                }
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }
                 }
-            }) { Text("Сохранить") }
+            ) {
+                if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Text("Сохранить")
+            }
         },
-        dismissButton = { TextButton(onClick = { showDialog = false }) { Text("Отмена") } }
+        dismissButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = { showDialog = false; oldPin = ""; newPin = ""; repeatPin = "" }
+            ) { Text("Отмена") }
+        }
     )
 }
 
@@ -3945,10 +4114,12 @@ private fun FileVaultScreen(
 @Composable
 private fun MainStoragePinGate(onBack: () -> Unit, content: @Composable () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val verifier = remember { AppPreferences.storagePinVerifier(context) }
     var unlocked by remember { mutableStateOf(verifier == null) }
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
     if (unlocked) {
         content()
     } else {
@@ -3961,24 +4132,53 @@ private fun MainStoragePinGate(onBack: () -> Unit, content: @Composable () -> Un
                     Text("Введите PIN для доступа к контактам, файлам и фотографиям.")
                     OutlinedTextField(
                         value = pin,
-                        onValueChange = { value -> if (value.length <= 10 && value.all { c -> c in '0'..'9' }) pin = value },
+                        onValueChange = { value ->
+                            if (!busy && value.length <= 10 && value.all { c -> c in '0'..'9' }) {
+                                pin = value
+                                error = null
+                            }
+                        },
+                        enabled = !busy,
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         label = { Text("PIN") }
                     )
+                    if (busy) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Проверка PIN…", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     if (error != null) Text(error!!, color = MaterialTheme.colorScheme.error)
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    val saved = verifier
-                    if (saved != null && PinCode.verify(pin, saved.saltHex, saved.hashHex)) unlocked = true
-                    else error = "Неверный PIN."
-                    pin = ""
-                }) { Text("Продолжить") }
+                TextButton(
+                    enabled = !busy && pin.length in 4..10,
+                    onClick = {
+                        val saved = verifier ?: return@TextButton
+                        val enteredPin = pin
+                        pin = ""
+                        error = null
+                        busy = true
+                        scope.launch {
+                            val valid = withContext(Dispatchers.Default) {
+                                PinCode.verify(enteredPin, saved.saltHex, saved.hashHex)
+                            }
+                            if (valid) unlocked = true else error = "Неверный PIN."
+                            busy = false
+                        }
+                    }
+                ) {
+                    if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Text("Продолжить")
+                }
             },
-            dismissButton = { TextButton(onClick = onBack) { Text("Назад") } }
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = onBack) { Text("Назад") }
+            }
         )
     }
 }
@@ -4010,6 +4210,7 @@ private fun FileVaultScreenContent(
     var showMainVaultPinDialog by remember { mutableStateOf(false) }
     var mainVaultPinInput by remember { mutableStateOf("") }
     var mainVaultPinError by remember { mutableStateOf<String?>(null) }
+    var mainVaultPinBusy by remember { mutableStateOf(false) }
     var mainVaultFiles by remember { mutableStateOf<List<VaultFile>>(emptyList()) }
     var selectedMainVaultIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var playingFileId by remember { mutableStateOf<String?>(null) }
@@ -4324,44 +4525,83 @@ private fun FileVaultScreenContent(
     }
 
     if (showMainVaultPinDialog) AlertDialog(
-        onDismissRequest = { showMainVaultPinDialog = false; mainVaultPinInput = "" },
+        onDismissRequest = {
+            if (!mainVaultPinBusy) {
+                showMainVaultPinDialog = false
+                mainVaultPinInput = ""
+            }
+        },
         title = { Text("PIN обычного хранилища") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Для выбора файлов из обычного хранилища введите его PIN.")
                 OutlinedTextField(
                     value = mainVaultPinInput,
-                    onValueChange = { if (it.length <= 10 && it.all { c -> c in '0'..'9' }) mainVaultPinInput = it },
+                    onValueChange = {
+                        if (!mainVaultPinBusy && it.length <= 10 && it.all { c -> c in '0'..'9' }) {
+                            mainVaultPinInput = it
+                            mainVaultPinError = null
+                        }
+                    },
+                    enabled = !mainVaultPinBusy,
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     label = { Text("PIN") }
                 )
+                if (mainVaultPinBusy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Проверка PIN…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (mainVaultPinError != null) Text(mainVaultPinError!!, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val verifier = AppPreferences.storagePinVerifier(context)
-                if (verifier != null && PinCode.verify(mainVaultPinInput, verifier.saltHex, verifier.hashHex)) {
-                    showMainVaultPinDialog = false
-                    mainVaultPinInput = ""
-                    busy = true
-                    scope.launch {
-                        val source = mainRepository
-                        if (source != null) mainVaultFiles = withContext(Dispatchers.IO) { source.loadAll() }
-                        selectedMainVaultIds = emptySet()
-                        showMainVaultPicker = source != null
-                        if (source == null) message = "Обычное хранилище сейчас недоступно."
-                        busy = false
+            TextButton(
+                enabled = !mainVaultPinBusy && mainVaultPinInput.length in 4..10,
+                onClick = {
+                    val verifier = AppPreferences.storagePinVerifier(context)
+                    if (verifier == null) {
+                        mainVaultPinError = "PIN хранилища не настроен."
+                    } else {
+                        val enteredPin = mainVaultPinInput
+                        mainVaultPinInput = ""
+                        mainVaultPinError = null
+                        mainVaultPinBusy = true
+                        scope.launch {
+                            val valid = withContext(Dispatchers.Default) {
+                                PinCode.verify(enteredPin, verifier.saltHex, verifier.hashHex)
+                            }
+                            if (valid) {
+                                showMainVaultPinDialog = false
+                                busy = true
+                                val source = mainRepository
+                                if (source != null) mainVaultFiles = withContext(Dispatchers.IO) { source.loadAll() }
+                                selectedMainVaultIds = emptySet()
+                                showMainVaultPicker = source != null
+                                if (source == null) message = "Обычное хранилище сейчас недоступно."
+                                busy = false
+                            } else {
+                                mainVaultPinError = "Неверный PIN."
+                            }
+                            mainVaultPinBusy = false
+                        }
                     }
-                } else {
-                    mainVaultPinInput = ""
-                    mainVaultPinError = "Неверный PIN."
                 }
-            }) { Text("Продолжить") }
+            ) {
+                if (mainVaultPinBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Text("Продолжить")
+            }
         },
-        dismissButton = { TextButton(onClick = { showMainVaultPinDialog = false; mainVaultPinInput = "" }) { Text("Отмена") } }
+        dismissButton = {
+            TextButton(
+                enabled = !mainVaultPinBusy,
+                onClick = { showMainVaultPinDialog = false; mainVaultPinInput = "" }
+            ) { Text("Отмена") }
+        }
     )
 
     if (showMainVaultPicker) {
