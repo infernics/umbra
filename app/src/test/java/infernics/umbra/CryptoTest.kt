@@ -301,4 +301,27 @@ class CryptoTest {
         original.fill(0)
     }
 
+    @Test
+    fun hiddenAndMainPrivateContactsUseDifferentAuthenticationContexts() {
+        val crypto = Crypto.fromPassphrase("contact context test", Crypto.newSalt())
+        val plaintext = "{\"contacts\":[]}"
+        val mainAad = Crypto.contextAad("private-contacts", ContactRepository.MAIN_VAULT_CONTEXT)
+        val hiddenAad = Crypto.contextAad("private-contacts", ContactRepository.HIDDEN_VAULT_CONTEXT)
+        val encryptedMain = crypto.encrypt(plaintext, mainAad)
+        val encryptedHidden = crypto.encrypt(plaintext, hiddenAad)
+        assertEquals(plaintext, crypto.decryptToText(encryptedMain, mainAad))
+        assertEquals(plaintext, crypto.decryptToText(encryptedHidden, hiddenAad))
+        try {
+            crypto.decryptToText(encryptedMain, hiddenAad)
+            fail("Main contacts must not decrypt in the hidden vault context")
+        } catch (_: Exception) {
+        }
+        try {
+            crypto.decryptToText(encryptedHidden, mainAad)
+            fail("Hidden contacts must not decrypt in the main vault context")
+        } catch (_: Exception) {
+        }
+        crypto.destroy()
+    }
+
 }

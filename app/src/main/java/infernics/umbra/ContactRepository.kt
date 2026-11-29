@@ -35,21 +35,27 @@ internal fun validatePrivateContact(name: String, phone: String): Pair<String, S
     return normalizedName to normalizedPhone
 }
 
-class ContactRepository(context: Context, private val crypto: Crypto) {
+class ContactRepository(
+    context: Context,
+    private val crypto: Crypto,
+    directoryName: String = DIRECTORY_NAME,
+    vaultContext: String = MAIN_VAULT_CONTEXT
+) {
     private val generation = StorageGate.currentGeneration()
     private val directory = StorageGate.withAccess(generation) {
-        File(context.filesDir, DIRECTORY_NAME).apply {
+        File(context.filesDir, directoryName).apply {
             check(isDirectory || mkdirs()) { "Не удалось подготовить зашифрованное хранилище контактов." }
         }
     }
     private val contactsFile = File(directory, FILE_NAME)
+    private val contactsAad = Crypto.contextAad("private-contacts", vaultContext)
 
     @Synchronized
     fun loadAll(): List<PrivateContact> = StorageGate.withAccess(generation) {
         if (!AtomicFileIO.existsRecoverable(contactsFile)) return@withAccess emptyList()
         val encrypted = AtomicFileIO.readBytes(contactsFile)
         val jsonText = try {
-            crypto.decryptToText(encrypted, CONTACTS_AAD)
+            crypto.decryptToText(encrypted, contactsAad)
         } finally {
             encrypted.fill(0)
         }
@@ -95,7 +101,7 @@ class ContactRepository(context: Context, private val crypto: Crypto) {
             .put("version", FORMAT_VERSION)
             .put("contacts", array)
             .toString()
-        val encrypted = crypto.encrypt(plaintext, CONTACTS_AAD)
+        val encrypted = crypto.encrypt(plaintext, contactsAad)
         try {
             AtomicFileIO.writeBytes(contactsFile, encrypted)
         } finally {
@@ -108,12 +114,17 @@ class ContactRepository(context: Context, private val crypto: Crypto) {
         const val FILE_NAME = "contacts.enc"
         private const val FORMAT_VERSION = 1
         private const val MAX_CONTACTS = 10000
-        private val CONTACTS_AAD = Crypto.contextAad("private-contacts", "main-vault")
+        const val MAIN_VAULT_CONTEXT = "main-vault"
+        const val HIDDEN_VAULT_CONTEXT = "hidden-vault"
     }
 }
 
 
-internal fun validatePrivateContactsBackup(crypto: Crypto, encryptedFile: File) {
+internal fun validatePrivateContactsBackup(
+    crypto: Crypto,
+    encryptedFile: File,
+    vaultContext: String = ContactRepository.MAIN_VAULT_CONTEXT
+) {
     require(encryptedFile.isFile && encryptedFile.length() in 1L..(16L * 1024L * 1024L)) {
         "Некорректный размер списка контактов в резервной копии."
     }
@@ -121,7 +132,7 @@ internal fun validatePrivateContactsBackup(crypto: Crypto, encryptedFile: File) 
     val jsonText = try {
         crypto.decryptToText(
             encrypted,
-            Crypto.contextAad("private-contacts", "main-vault")
+            Crypto.contextAad("private-contacts", vaultContext)
         )
     } finally {
         encrypted.fill(0)

@@ -11,6 +11,7 @@ class BackupArchiveRulesTest {
         assertTrue(BackupArchiveRules.isAllowedEntryPath("contacts/contacts.enc"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("file_vault/7c0d9d3d-1f91-4d90-a9db-1a6f19ab67b1.data.enc"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("hidden/${HiddenVault.DIRECTORY_NAME}/7c0d9d3d-1f91-4d90-a9db-1a6f19ab67b1.meta.enc"))
+        assertTrue(BackupArchiveRules.isAllowedEntryPath("hidden/${HiddenVault.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("hidden/${HiddenVault.METADATA_FILE_NAME}"))
         assertTrue(BackupArchiveRules.isAllowedEntryPath("security/main-check.enc"))
         assertFalse(BackupArchiveRules.isAllowedEntryPath("../outside.enc"))
@@ -30,7 +31,8 @@ class BackupArchiveRulesTest {
                 "file_vault/item-1.meta.enc",
                 "hidden/${HiddenVault.METADATA_FILE_NAME}",
                 "hidden/${HiddenVault.DIRECTORY_NAME}/item-2.data.enc",
-                "hidden/${HiddenVault.DIRECTORY_NAME}/item-2.meta.enc"
+                "hidden/${HiddenVault.DIRECTORY_NAME}/item-2.meta.enc",
+                "hidden/${HiddenVault.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}"
             )
         )
     }
@@ -69,4 +71,14 @@ class BackupImportInputValidationTest {
     fun rejectsUsingTheSamePasswordForBothFields() {
         assertTrue(BackupImportInputValidation.error("x", "x")!!.contains("должны отличаться"))
     }
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsHiddenContactsWithoutHiddenVerifierMetadata() {
+        BackupArchiveRules.validateFilePairs(
+            setOf(
+                "security/main-check.enc",
+                "hidden/${HiddenVault.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}"
+            )
+        )
+    }
+
 }

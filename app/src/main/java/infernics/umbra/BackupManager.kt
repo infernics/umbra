@@ -64,6 +64,7 @@ internal object BackupArchiveRules {
         return when {
             path.startsWith("notes/") -> simpleEncryptedName.matches(path.removePrefix("notes/"))
             path == "${ContactRepository.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}" -> true
+            path == "hidden/${HiddenVault.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}" -> true
             path.startsWith("file_vault/") -> fileEncryptedName.matches(path.removePrefix("file_vault/"))
             path.startsWith("hidden/${HiddenVault.DIRECTORY_NAME}/") ->
                 fileEncryptedName.matches(path.removePrefix("hidden/${HiddenVault.DIRECTORY_NAME}/"))
@@ -78,6 +79,7 @@ internal object BackupArchiveRules {
         path == "security/main-check.enc" -> 128L
         path == "security/panic.credential" -> 52L
         path == "hidden/${HiddenVault.METADATA_FILE_NAME}" -> 4096L
+        path == "hidden/${HiddenVault.DIRECTORY_NAME}/${ContactRepository.FILE_NAME}" -> 16L * 1024L * 1024L
         path.endsWith(".meta.enc") -> 1024L * 1024L
         path.startsWith("notes/") -> 16L * 1024L * 1024L
         path.startsWith("contacts/") -> 16L * 1024L * 1024L
@@ -95,8 +97,9 @@ internal object BackupArchiveRules {
         }
 
         val hiddenPrefix = "hidden/${HiddenVault.DIRECTORY_NAME}/"
-        val hiddenIds = paths.filter { it.startsWith(hiddenPrefix) }
-            .groupBy { encryptedFileId(it.removePrefix(hiddenPrefix)) }
+        val hiddenIds = paths.filter { path ->
+            path.startsWith(hiddenPrefix) && fileEncryptedName.matches(path.removePrefix(hiddenPrefix))
+        }.groupBy { encryptedFileId(it.removePrefix(hiddenPrefix)) }
         hiddenIds.values.forEach { pair ->
             require(pair.size == 2 && pair.any { it.endsWith(".data.enc") } && pair.any { it.endsWith(".meta.enc") }) {
                 "В резервной копии найдена неполная пара зашифрованных файлов."
@@ -411,7 +414,7 @@ internal object BackupManager {
 
         val hiddenMetadata = File(context.filesDir, HiddenVault.METADATA_FILE_NAME)
         val hiddenDirectory = File(context.filesDir, HiddenVault.DIRECTORY_NAME)
-        recoverAtomicFiles(hiddenDirectory) { it.endsWith(".meta.enc") }
+        recoverAtomicFiles(hiddenDirectory) { it == ContactRepository.FILE_NAME || it.endsWith(".meta.enc") }
         if (AtomicFileIO.existsRecoverable(hiddenMetadata)) {
             
             AtomicFileIO.readBytes(hiddenMetadata).fill(0)
@@ -419,11 +422,13 @@ internal object BackupManager {
         if (hiddenMetadata.isFile) {
             add("hidden/${HiddenVault.METADATA_FILE_NAME}", hiddenMetadata)
             hiddenDirectory.listFiles().orEmpty()
-                .filter { it.isFile && (it.name.endsWith(".data.enc") || it.name.endsWith(".meta.enc")) }
+                .filter { it.isFile && (it.name.endsWith(".data.enc") || it.name.endsWith(".meta.enc") || it.name == ContactRepository.FILE_NAME) }
                 .forEach { add("hidden/${HiddenVault.DIRECTORY_NAME}/${it.name}", it) }
         } else {
-            require(hiddenDirectory.listFiles().orEmpty().none { it.isFile && (it.name.endsWith(".data.enc") || it.name.endsWith(".meta.enc")) }) {
-                "Найдены зашифрованные файлы без ключевого описания; резервная копия отменена."
+            require(hiddenDirectory.listFiles().orEmpty().none {
+                it.isFile && (it.name.endsWith(".data.enc") || it.name.endsWith(".meta.enc") || it.name == ContactRepository.FILE_NAME)
+            }) {
+                "Найдены данные скрытого хранилища без ключевого описания; резервная копия отменена."
             }
         }
 

@@ -11,6 +11,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import android.app.Activity
 import android.content.Intent
@@ -941,9 +942,13 @@ private fun MainScreen(
                 }
             }
         )
-        MainPage.CONTACTS -> ContactsScreen(
+        MainPage.CONTACTS -> FileVaultScreen(
+            activity = activity,
             crypto = crypto,
-            onBack = { page = MainPage.NOTES }
+            onBack = { page = MainPage.NOTES },
+            onLock = onLock,
+            onOpenCamera = { cameraVisible = true },
+            initialTab = 2
         )
         MainPage.FILES -> FileVaultScreen(
             activity = activity,
@@ -1149,13 +1154,13 @@ private fun NotesListScreen(
                         }
                     } else {
                         IconButton(onClick = onOpenContacts) {
-                            Icon(Icons.Default.Phone, contentDescription = "Скрытые контакты", modifier = Modifier.size(24.dp))
-                        }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
+                            Icon(Icons.Default.Phone, contentDescription = "Контакты", modifier = Modifier.size(24.dp))
                         }
                         IconButton(onClick = onOpenFiles) {
                             Icon(Icons.Default.FolderOpen, contentDescription = "Зашифрованные файлы")
+                        }
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(Icons.Default.Settings, contentDescription = "Настройки", modifier = Modifier.size(24.dp))
                         }
                         val baseViewConfiguration = LocalViewConfiguration.current
                         val fiveSecondViewConfiguration = remember(baseViewConfiguration) {
@@ -1235,6 +1240,9 @@ private fun NotesListScreen(
                                     translationY = if (draggedId == note.id) dragOffset else 0f
                                     shadowElevation = if (draggedId == note.id) 12.dp.toPx() else 0f
                                 },
+                            colors = androidx.compose.material3.CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                            ),
                             border = BorderStroke(
                                 if (note.id in selectedNoteIds) 1.5.dp else 1.dp,
                                 if (note.id in selectedNoteIds) MaterialTheme.colorScheme.primary
@@ -1401,14 +1409,13 @@ private fun CompactChecklistCheckbox(
     }
 }
 
-// The marker uses an invisible Unicode sentinel plus two em spaces and one
-// en space. The custom rounded checkbox is drawn above the text field; keeping
+// The marker uses an invisible Unicode sentinel plus two em spaces. The custom rounded checkbox is drawn above the text field; keeping
 // the sentinel glyph invisible means an IME style refresh can never expose a
 // fallback-font square underneath the real checkbox. The spaces reserve the
 // checkbox hit area and a small gap before the first typed character.
-internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003\u2002"
-internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003\u2002"
-internal const val NOTE_CHECKBOX_MARKER_LENGTH = 4
+internal const val NOTE_CHECKBOX_EMPTY = "\u200B\u2003\u2003"
+internal const val NOTE_CHECKBOX_DONE = "\u200C\u2003\u2003"
+internal const val NOTE_CHECKBOX_MARKER_LENGTH = 3
 
 internal data class EditorTypingFormat(
     val bold: Boolean = false,
@@ -1654,7 +1661,7 @@ internal fun buildEditorBody(
                 ParagraphStyle(
                     lineHeight = 20.sp,
                     textIndent = if (block.type == DocumentBlockType.CHECKLIST) {
-                        TextIndent(firstLine = 0.sp, restLine = 45.sp)
+                        TextIndent(firstLine = 0.sp, restLine = 36.sp)
                     } else {
                         TextIndent(firstLine = 0.sp, restLine = 0.sp)
                     }
@@ -2276,7 +2283,7 @@ private fun NoteEditorScreen(
                 textStyle = MaterialTheme.typography.headlineMedium.copy(
                     color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 30.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.Normal,
                     lineHeight = 38.sp
                 ),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -2288,7 +2295,7 @@ private fun NoteEditorScreen(
                             style = MaterialTheme.typography.headlineMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .65f),
                                 fontSize = 30.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Normal
                             )
                         )
                         inner()
@@ -2474,13 +2481,19 @@ private fun NoteEditorScreen(
 @Composable
 private fun ContactsScreen(
     crypto: Crypto,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    directoryName: String = ContactRepository.DIRECTORY_NAME,
+    vaultContext: String = ContactRepository.MAIN_VAULT_CONTEXT,
+    embedded: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val repository = remember(crypto) { ContactRepository(context, crypto) }
-    var contacts by remember(crypto) { mutableStateOf<List<PrivateContact>>(emptyList()) }
-    var loaded by remember(crypto) { mutableStateOf(false) }
+    val repository = remember(crypto, directoryName, vaultContext) {
+        ContactRepository(context, crypto, directoryName, vaultContext)
+    }
+    var contacts by remember(crypto, directoryName, vaultContext) { mutableStateOf<List<PrivateContact>>(emptyList()) }
+    var loaded by remember(crypto, directoryName, vaultContext) { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteConfirmation by remember { mutableStateOf(false) }
     var showEditor by remember { mutableStateOf(false) }
@@ -2492,12 +2505,16 @@ private fun ContactsScreen(
     var loadError by remember { mutableStateOf<String?>(null) }
     val selectionMode = selectedIds.isNotEmpty()
 
+    BackHandler(enabled = embedded && selectionMode) {
+        selectedIds = emptySet()
+    }
+
     suspend fun reload() {
         contacts = withContext(Dispatchers.IO) { repository.loadAll() }
         loaded = true
     }
 
-    LaunchedEffect(crypto) {
+    LaunchedEffect(crypto, directoryName, vaultContext) {
         try {
             reload()
         } catch (_: Exception) {
@@ -2603,8 +2620,9 @@ private fun ContactsScreen(
     }
 
     Scaffold(
+        modifier = modifier,
         topBar = {
-            TopAppBar(
+            if (!embedded) TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = {
                         if (selectionMode) selectedIds = emptySet() else onBack()
@@ -2616,7 +2634,7 @@ private fun ContactsScreen(
                     }
                 },
                 title = {
-                    Text(if (selectionMode) "Выбрано: ${selectedIds.size}" else "Скрытые контакты")
+                    Text(if (selectionMode) "Выбрано: ${selectedIds.size}" else "Контакты")
                 },
                 actions = {
                     if (selectionMode) {
@@ -2630,14 +2648,34 @@ private fun ContactsScreen(
                     }
                 }
             )
+        },
+        floatingActionButton = {
+            if (embedded && !selectionMode) {
+                FloatingActionButton(onClick = ::openNewContact, enabled = loaded && loadError == null) {
+                    Icon(Icons.Default.Add, contentDescription = "Добавить контакт")
+                }
+            }
         }
     ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+        if (embedded && selectionMode) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Выбрано: ${selectedIds.size}", modifier = Modifier.weight(1f))
+                IconButton(onClick = { showDeleteConfirmation = true }) {
+                    Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные контакты")
+                }
+                IconButton(onClick = { selectedIds = emptySet() }) {
+                    Icon(Icons.Default.Close, contentDescription = "Отменить выбор")
+                }
+            }
+        }
         when {
-            !loaded -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+            !loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
             contacts.isEmpty() -> Column(
-                Modifier.fillMaxSize().padding(padding).padding(28.dp),
+                Modifier.fillMaxSize().padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -2649,18 +2687,17 @@ private fun ContactsScreen(
                     style = MaterialTheme.typography.titleMedium
                 )
                 Spacer(Modifier.height(6.dp))
-                Text(
-                    loadError ?: "Добавленные номера будут храниться только в зашифрованном хранилище Umbra.",
-                    color = if (loadError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                if (loadError == null) {
+                if (loadError != null) {
+                    Text(loadError!!, color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+                if (loadError == null && !embedded) {
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = ::openNewContact) { Text("Добавить контакт") }
                 }
             }
             else -> LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -2720,6 +2757,7 @@ private fun ContactsScreen(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -3247,7 +3285,7 @@ private fun SettingsScreen(
         }
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState())) {
-            Text("Umbra · версия 1.4.28", style = MaterialTheme.typography.labelMedium,
+            Text("Umbra · версия 1.4.29", style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(22.dp))
             Text("Внешний вид", style = MaterialTheme.typography.titleMedium)
@@ -3474,7 +3512,8 @@ private fun FileVaultScreen(
     onBack: () -> Unit,
     onLock: () -> Unit,
     onOpenCamera: () -> Unit,
-    storageDirectoryName: String = "file_vault"
+    storageDirectoryName: String = "file_vault",
+    initialTab: Int = 0
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -3711,13 +3750,23 @@ private fun FileVaultScreen(
     val imageGroups = filteredImageFiles
         .groupBy { item -> PhotoDatePolicy.dayKey(item.dateTakenAt ?: item.addedAt) }
         .toSortedMap(compareByDescending { it })
-    var selectedTab by remember(storageDirectoryName) { mutableStateOf(0) }
+    var selectedTab by remember(storageDirectoryName, initialTab) { mutableStateOf(initialTab.coerceIn(0, 2)) }
+    LaunchedEffect(selectedTab) {
+        if (selectedTab == 2) {
+            selectedIds = emptySet()
+            selectionMode = false
+            showSearch = false
+            searchQuery = ""
+        }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    if (selectionMode) Text("Выбрано: ${selectedIds.size}") else Column {
+                    if (selectionMode) Text("Выбрано: ${selectedIds.size}")
+                    else if (selectedTab == 2) Text("Контакты")
+                    else Column {
                         Text("Файловое хранилище")
                         Text("Файлы шифруются отдельно от заметок",
                             style = MaterialTheme.typography.labelSmall,
@@ -3736,31 +3785,35 @@ private fun FileVaultScreen(
                     }
                 },
                 actions = {
-                    if (selectionMode) {
-                        IconButton(onClick = { selectedIds = files.map { it.id }.toSet() }) {
-                            Icon(Icons.Default.CheckBox, contentDescription = "Выбрать все")
+                    if (selectedTab != 2) {
+                        if (selectionMode) {
+                            IconButton(onClick = { selectedIds = files.map { it.id }.toSet() }) {
+                                Icon(Icons.Default.CheckBox, contentDescription = "Выбрать все")
+                            }
+                            IconButton(onClick = ::requestBatchExport, enabled = selectedIds.isNotEmpty()) {
+                                Icon(Icons.Default.SaveAlt, contentDescription = "Расшифровать выбранные")
+                            }
+                            IconButton(onClick = { confirmBatchDelete = true }, enabled = selectedIds.isNotEmpty()) {
+                                Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные")
+                            }
+                        } else if (files.isNotEmpty()) {
+                            IconButton(onClick = { selectionMode = true }) {
+                                Icon(Icons.Default.CheckBox, contentDescription = "Выбрать файлы")
+                            }
                         }
-                        IconButton(onClick = ::requestBatchExport, enabled = selectedIds.isNotEmpty()) {
-                            Icon(Icons.Default.SaveAlt, contentDescription = "Расшифровать выбранные")
-                        }
-                        IconButton(onClick = { confirmBatchDelete = true }, enabled = selectedIds.isNotEmpty()) {
-                            Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные")
-                        }
-                    } else if (files.isNotEmpty()) {
-                        IconButton(onClick = { selectionMode = true }) {
-                            Icon(Icons.Default.CheckBox, contentDescription = "Выбрать файлы")
+                        if (!selectionMode) {
+                            IconButton(onClick = {
+                                showSearch = !showSearch
+                                if (!showSearch) searchQuery = ""
+                            }) {
+                                Icon(
+                                    if (showSearch) Icons.Default.Close else Icons.Default.Search,
+                                    contentDescription = if (showSearch) "Закрыть поиск" else "Поиск по названию или дате"
+                                )
+                            }
                         }
                     }
                     if (!selectionMode) {
-                        IconButton(onClick = {
-                            showSearch = !showSearch
-                            if (!showSearch) searchQuery = ""
-                        }) {
-                            Icon(
-                                if (showSearch) Icons.Default.Close else Icons.Default.Search,
-                                contentDescription = if (showSearch) "Закрыть поиск" else "Поиск по названию или дате"
-                            )
-                        }
                         IconButton(onClick = onLock) {
                             Icon(Icons.Default.Lock, contentDescription = "Заблокировать")
                         }
@@ -3773,12 +3826,12 @@ private fun FileVaultScreen(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (!selectionMode) {
+                if (!selectionMode && selectedTab != 2) {
                     SmallFloatingActionButton(onClick = onOpenCamera) {
                         Icon(Icons.Default.PhotoCamera, contentDescription = "Открыть камеру")
                     }
                 }
-                FloatingActionButton(
+                if (selectedTab != 2) FloatingActionButton(
                     onClick = {
                         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
@@ -3800,8 +3853,24 @@ private fun FileVaultScreen(
             }
         }
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            if (message != null) {
+        Column(
+            Modifier.fillMaxSize().padding(padding).pointerInput(selectedTab) {
+                var horizontalDistance = 0f
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { change, dragAmount ->
+                        horizontalDistance += dragAmount
+                        change.consume()
+                    },
+                    onDragEnd = {
+                        if (horizontalDistance <= -56f) selectedTab = (selectedTab + 1).coerceAtMost(2)
+                        else if (horizontalDistance >= 56f) selectedTab = (selectedTab - 1).coerceAtLeast(0)
+                        horizontalDistance = 0f
+                    },
+                    onDragCancel = { horizontalDistance = 0f }
+                )
+            }
+        ) {
+            if (message != null && selectedTab != 2) {
                 Text(
                     message!!,
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp),
@@ -3819,6 +3888,11 @@ private fun FileVaultScreen(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     text = { Text("Документы (${otherFiles.size})") }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = { Text("Контакты") }
                 )
             }
             if (showSearch) {
@@ -3839,6 +3913,16 @@ private fun FileVaultScreen(
                 )
             }
             when {
+                selectedTab == 2 -> ContactsScreen(
+                    crypto = crypto,
+                    onBack = onBack,
+                    directoryName = if (storageDirectoryName == HiddenVault.DIRECTORY_NAME)
+                        HiddenVault.DIRECTORY_NAME else ContactRepository.DIRECTORY_NAME,
+                    vaultContext = if (storageDirectoryName == HiddenVault.DIRECTORY_NAME)
+                        ContactRepository.HIDDEN_VAULT_CONTEXT else ContactRepository.MAIN_VAULT_CONTEXT,
+                    embedded = true,
+                    modifier = Modifier.weight(1f)
+                )
                 loading || busy -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
