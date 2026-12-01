@@ -28,6 +28,33 @@ class NoteEditorTextLogicTest {
         assertFalse(isEditorBoundaryBackspace(textPrevious, actualDeletion))
     }
     @Test
+    fun mergingParagraphKeepsFocusedCurrentBlockIdentityAndPreviousFormatting() {
+        val previous = DocumentBlock(
+            id = "previous-id",
+            type = DocumentBlockType.CHECKLIST,
+            text = "Первая",
+            checked = true
+        )
+        val current = DocumentBlock(
+            id = "current-id",
+            type = DocumentBlockType.PARAGRAPH,
+            text = "Вторая"
+        )
+
+        val merged = mergeEditorBlocksPreservingCurrentIdentity(
+            previous = previous,
+            current = current,
+            mergedText = "ПерваяВторая",
+            mergedStyles = emptyList()
+        )
+
+        assertEquals("current-id", merged.id)
+        assertEquals(DocumentBlockType.CHECKLIST, merged.type)
+        assertEquals("ПерваяВторая", merged.text)
+        assertTrue(merged.checked)
+    }
+
+    @Test
     fun checkboxMarkerIsZeroWidthAndIndentReservesCheckboxColumn() {
         assertEquals(1, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)

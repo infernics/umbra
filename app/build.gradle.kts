@@ -38,11 +38,19 @@ android {
         applicationId = "infernics.umbra"
         minSdk = 26
         targetSdk = 34
-        versionCode = 49
+        // CI test builds must be installable over earlier test APKs as well.
+        versionCode = 50 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0)
         versionName = "1.4.41-alpha.1"
     }
 
     buildTypes {
+        getByName("debug") {
+            // When CI has the Alpha keystore, sign the installable test APK with
+            // the same key as Alpha releases so it can update an installed build.
+            if (releaseSigningReady) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         getByName("release") {
             isMinifyEnabled = false
             if (releaseSigningReady) {

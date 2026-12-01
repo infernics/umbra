@@ -1536,6 +1536,17 @@ internal fun isEditorBoundaryBackspace(previous: TextFieldValue, incoming: TextF
 
 private const val EDITOR_BLOCK_BOUNDARY = "\u2060" // invisible word-joiner sentinel for IME Backspace
 
+internal fun mergeEditorBlocksPreservingCurrentIdentity(
+    previous: DocumentBlock,
+    current: DocumentBlock,
+    mergedText: String,
+    mergedStyles: List<NoteTextStyle>
+): DocumentBlock = previous.copy(
+    id = current.id,
+    text = mergedText,
+    textStyles = mergedStyles
+)
+
 internal data class EditorTypingFormat(
     val bold: Boolean = false,
     val italic: Boolean = false,
@@ -2322,23 +2333,30 @@ private fun NoteEditorScreen(
             append(previousValue.annotatedString)
             append(currentValue.annotatedString)
         }
-        val mergedBlock = previous.copy(
-            text = mergedAnnotated.text,
-            textStyles = storedStylesForEditorBlock(previous, mergedAnnotated)
+        // Keep the currently focused block's identity. Removing its composable
+        // disposes BasicTextField and restarts the Android IME, causing the keyboard
+        // to flicker. The merged content takes the previous block's formatting/type,
+        // but remains under the current block ID so the focused field survives.
+        val mergedBlock = mergeEditorBlocksPreservingCurrentIdentity(
+            previous = previous,
+            current = block,
+            mergedText = mergedAnnotated.text,
+            mergedStyles = storedStylesForEditorBlock(previous, mergedAnnotated)
         )
         val mergedBlocks = blocks.toMutableList().apply {
-            set(index - 1, mergedBlock)
             removeAt(index)
+            set(index - 1, mergedBlock)
         }
         blocks = mergedBlocks
-        fieldValues = (fieldValues - previous.id - block.id) + (
-            previous.id to TextFieldValue(
+        fieldValues = (fieldValues - previous.id) + (
+            block.id to TextFieldValue(
                 buildEditorBlockText(mergedBlock),
-                selection = TextRange(previous.text.length)
+                selection = TextRange(previousValue.text.length)
             )
         )
-        activeBlockId = previous.id
-        pendingFocus = previous.id to previous.text.length
+        activeBlockId = block.id
+        // Do not request focus again: the same BasicTextField remains focused.
+        pendingFocus = null
         markDirty()
         return true
     }
