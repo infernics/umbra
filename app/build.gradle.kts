@@ -40,7 +40,7 @@ android {
         targetSdk = 34
         // CI test builds must be installable over earlier test APKs as well.
         versionCode = 50 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0)
-        versionName = "1.4.41-alpha.1"
+        versionName = "1.5.0-alpha.1"
     }
 
     buildTypes {
@@ -92,6 +92,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:1.5.3")
     implementation("androidx.camera:camera-lifecycle:1.5.3")
     implementation("androidx.camera:camera-view:1.5.3")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
 
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")

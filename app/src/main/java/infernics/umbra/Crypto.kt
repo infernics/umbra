@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -19,6 +20,13 @@ import java.util.IdentityHashMap
 
 
 
+
+internal data class EncryptedStreamChunk(
+    val index: Int,
+    val headerOffset: Long,
+    val plainStart: Long,
+    val plainLength: Int
+)
 
 class Crypto private constructor(rawKey: ByteArray) {
     private val key: SecretKey = WipeableAesKey(rawKey)
@@ -193,6 +201,97 @@ class Crypto private constructor(rawKey: ByteArray) {
     
     fun decryptStream(input: InputStream, output: OutputStream, aad: ByteArray): Long =
         decryptStreamInternal(input, output, aad)
+
+    /** Builds a small in-memory index without decrypting the video payload. */
+    internal fun buildStreamChunkIndex(
+        file: RandomAccessFile,
+        aad: ByteArray,
+        expectedTotalBytes: Long
+    ): List<EncryptedStreamChunk> {
+        require(expectedTotalBytes >= 0L) { "Invalid encrypted stream size" }
+        file.seek(0L)
+        val magic = ByteArray(FILE_MAGIC.size)
+        file.readFully(magic)
+        require(magic.contentEquals(FILE_CONTEXT_MAGIC)) { "Video stream is not in the contextual encrypted format" }
+
+        val chunks = ArrayList<EncryptedStreamChunk>()
+        var chunkIndex = 0
+        var totalBytes = 0L
+        while (true) {
+            val headerOffset = file.filePointer
+            val plainLength = file.readInt()
+            if (plainLength == 0) {
+                val footerIv = ByteArray(IV_LEN)
+                val encryptedFooter = ByteArray(12 + TAG_LEN_BYTES)
+                var footerBytes: ByteArray? = null
+                try {
+                    file.readFully(footerIv)
+                    file.readFully(encryptedFooter)
+                    val footerCipher = fileCipher(Cipher.DECRYPT_MODE, footerIv).apply {
+                        updateAAD(streamFooterAad(magic, aad, chunkIndex))
+                    }
+                    footerBytes = footerCipher.doFinal(encryptedFooter)
+                    val footer = ByteBuffer.wrap(footerBytes)
+                    val expectedChunks = footer.int
+                    val expectedBytes = footer.long
+                    require(expectedChunks == chunkIndex && expectedBytes == totalBytes) {
+                        "Encrypted video footer does not match its contents"
+                    }
+                    require(totalBytes == expectedTotalBytes) { "Encrypted video size does not match metadata" }
+                    require(file.filePointer == file.length()) { "Unexpected data after encrypted video footer" }
+                    return chunks
+                } finally {
+                    footerIv.fill(0)
+                    encryptedFooter.fill(0)
+                    footerBytes?.fill(0)
+                    magic.fill(0)
+                }
+            }
+
+            require(plainLength in 1..FILE_CHUNK_SIZE) { "Invalid encrypted video block" }
+            require(chunks.size < 1_000_000) { "Encrypted video contains too many blocks" }
+            chunks += EncryptedStreamChunk(chunkIndex, headerOffset, totalBytes, plainLength)
+            totalBytes += plainLength.toLong()
+            require(totalBytes <= expectedTotalBytes) { "Encrypted video exceeds metadata size" }
+            val encryptedEnd = file.filePointer + IV_LEN + plainLength + TAG_LEN_BYTES
+            require(encryptedEnd <= file.length()) { "Truncated encrypted video block" }
+            file.seek(encryptedEnd)
+            chunkIndex++
+        }
+    }
+
+    /** Decrypts and authenticates one indexed video chunk for random-access playback. */
+    internal fun decryptStreamChunk(
+        file: RandomAccessFile,
+        chunk: EncryptedStreamChunk,
+        aad: ByteArray
+    ): ByteArray {
+        file.seek(0L)
+        val magic = ByteArray(FILE_MAGIC.size)
+        file.readFully(magic)
+        require(magic.contentEquals(FILE_CONTEXT_MAGIC)) { "Encrypted video format changed during playback" }
+        magic.fill(0)
+        file.seek(chunk.headerOffset)
+        val plainLength = file.readInt()
+        require(plainLength == chunk.plainLength && plainLength in 1..FILE_CHUNK_SIZE) {
+            "Encrypted video block metadata changed"
+        }
+        val iv = ByteArray(IV_LEN)
+        val encrypted = ByteArray(plainLength + TAG_LEN_BYTES)
+        try {
+            file.readFully(iv)
+            file.readFully(encrypted)
+            val cipher = fileCipher(Cipher.DECRYPT_MODE, iv).apply {
+                updateAAD(streamChunkAad(FILE_CONTEXT_MAGIC, aad, chunk.index, plainLength))
+            }
+            val plain = cipher.doFinal(encrypted)
+            require(plain.size == plainLength) { "Invalid decrypted video block length" }
+            return plain
+        } finally {
+            iv.fill(0)
+            encrypted.fill(0)
+        }
+    }
 
     private fun decryptStreamInternal(input: InputStream, output: OutputStream, aad: ByteArray?): Long {
         val data = DataInputStream(input)

@@ -35,6 +35,12 @@ data class NoteTextStyle(
     val colorArgb: Int? = null
 )
 
+data class NoteFolder(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 data class Note(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "",
@@ -48,7 +54,9 @@ data class Note(
     val sortOrder: Long = Long.MAX_VALUE,
     val colorArgb: Int? = null,
     val pinSalt: String? = null,
-    val pinHash: String? = null
+    val pinHash: String? = null,
+    val folderId: String? = null,
+    val tags: List<String> = emptyList()
 )
 
 
@@ -82,6 +90,7 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
     private val dir = StorageGate.withAccess(generation) {
         File(context.filesDir, "notes").apply { mkdirs() }
     }
+    private val catalogFile = File(dir, "catalog.enc")
 
     @Synchronized
     fun loadAll(): List<Note> = StorageGate.withAccess(generation) {
@@ -89,6 +98,7 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
             .orEmpty()
             .mapNotNull { file ->
                 when {
+                    file.name == catalogFile.name || file.name == "catalog.enc.bak" -> null
                     file.name.endsWith(".enc") -> file
                     file.name.endsWith(".enc.bak") -> File(dir, file.name.removeSuffix(".bak"))
                     else -> null
@@ -188,7 +198,14 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
                         sortOrder = json.optLong("sortOrder", Long.MAX_VALUE),
                         colorArgb = if (json.has("colorArgb") && !json.isNull("colorArgb")) json.optInt("colorArgb") else null,
                         pinSalt = json.optString("pinSalt").takeIf { it.isNotBlank() },
-                        pinHash = json.optString("pinHash").takeIf { it.isNotBlank() }
+                        pinHash = json.optString("pinHash").takeIf { it.isNotBlank() },
+                        folderId = json.optString("folderId").takeIf { it.isNotBlank() },
+                        tags = json.optJSONArray("tags")?.let { array ->
+                            buildList { for (index in 0 until array.length()) {
+                                val tag = array.optString(index).trim()
+                                if (tag.isNotBlank()) add(tag)
+                            } }
+                        }.orEmpty().distinctBy { normalizeNoteSearchText(it) }
                     ).also { note ->
                         
                         if (legacyRecord || blocksJson == null) runCatching { writeNote(note, file) }
@@ -200,6 +217,102 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
         } else {
             notes.sortedByDescending { it.updatedAt }
         }
+    }
+
+
+    @Synchronized
+    fun loadFolders(): List<NoteFolder> = StorageGate.withAccess(generation) {
+        if (!AtomicFileIO.existsRecoverable(catalogFile)) return@withAccess emptyList()
+        runCatching {
+            val encrypted = AtomicFileIO.readBytes(catalogFile)
+            val text = try {
+                crypto.decryptToText(encrypted, Crypto.contextAad("note-folders-catalog", "main"))
+            } finally { encrypted.fill(0) }
+            val array = JSONObject(text).optJSONArray("folders") ?: JSONArray()
+            buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.optJSONObject(index) ?: continue
+                    val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val name = item.optString("name").trim().takeIf { it.isNotBlank() } ?: continue
+                    add(NoteFolder(id, name, item.optLong("createdAt", 0L)))
+                }
+            }.distinctBy { it.id }
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun createFolder(name: String): NoteFolder = StorageGate.withAccess(generation) {
+        val clean = name.trim().take(48)
+        require(clean.isNotBlank()) { "Введите название папки." }
+        val folders = loadFolders()
+        require(folders.none { normalizeNoteSearchText(it.name) == normalizeNoteSearchText(clean) }) {
+            "Папка с таким названием уже существует."
+        }
+        val created = NoteFolder(name = clean)
+        saveFolders(folders + created)
+        created
+    }
+
+    @Synchronized
+    fun renameFolder(id: String, name: String) = StorageGate.withAccess(generation) {
+        val clean = name.trim().take(48)
+        require(clean.isNotBlank()) { "Введите название папки." }
+        val folders = loadFolders()
+        require(folders.any { it.id == id }) { "Папка не найдена." }
+        require(folders.none { it.id != id && normalizeNoteSearchText(it.name) == normalizeNoteSearchText(clean) }) {
+            "Папка с таким названием уже существует."
+        }
+        saveFolders(folders.map { if (it.id == id) it.copy(name = clean) else it })
+    }
+
+    @Synchronized
+    fun deleteFolder(id: String) = StorageGate.withAccess(generation) {
+        val folders = loadFolders()
+        require(folders.any { it.id == id }) { "Папка не найдена." }
+        loadAll().filter { it.folderId == id }.forEach { save(it.copy(folderId = null)) }
+        saveFolders(folders.filterNot { it.id == id })
+    }
+
+    @Synchronized
+    fun allTags(): List<String> = StorageGate.withAccess(generation) {
+        loadAll().filterNot(::isNotePinProtected).flatMap { it.tags }.distinctBy { normalizeNoteSearchText(it) }
+            .sortedBy { normalizeNoteSearchText(it) }
+    }
+
+    @Synchronized
+    fun renameTag(oldName: String, newName: String) = StorageGate.withAccess(generation) {
+        val clean = newName.trim().removePrefix("#").take(32)
+        require(clean.isNotBlank()) { "Введите название тега." }
+        val oldKey = normalizeNoteSearchText(oldName)
+        loadAll().filter { note -> note.tags.any { normalizeNoteSearchText(it) == oldKey } }.forEach { note ->
+            val updated = note.tags.map { if (normalizeNoteSearchText(it) == oldKey) clean else it }
+                .distinctBy { normalizeNoteSearchText(it) }
+            save(note.copy(tags = updated))
+        }
+    }
+
+    @Synchronized
+    fun deleteTag(name: String) = StorageGate.withAccess(generation) {
+        val key = normalizeNoteSearchText(name)
+        loadAll().filter { note -> note.tags.any { normalizeNoteSearchText(it) == key } }.forEach { note ->
+            save(note.copy(tags = note.tags.filterNot { normalizeNoteSearchText(it) == key }))
+        }
+    }
+
+    @Synchronized
+    fun moveNotesToFolder(ids: Collection<String>, folderId: String?) = StorageGate.withAccess(generation) {
+        if (folderId != null) require(loadFolders().any { it.id == folderId }) { "Папка не найдена." }
+        val selected = ids.toSet()
+        loadAll().filter { it.id in selected }.forEach { save(it.copy(folderId = folderId)) }
+    }
+
+    @Synchronized
+    private fun saveFolders(folders: List<NoteFolder>) {
+        val json = JSONObject().put("folders", JSONArray().apply {
+            folders.forEach { put(JSONObject().put("id", it.id).put("name", it.name).put("createdAt", it.createdAt)) }
+        })
+        val encrypted = crypto.encrypt(json.toString(), Crypto.contextAad("note-folders-catalog", "main"))
+        try { AtomicFileIO.writeBytes(catalogFile, encrypted) } finally { encrypted.fill(0) }
     }
 
     @Synchronized
@@ -279,6 +392,8 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
             .put("colorArgb", note.colorArgb)
             .put("pinSalt", note.pinSalt)
             .put("pinHash", note.pinHash)
+            .put("folderId", note.folderId)
+            .put("tags", JSONArray().apply { note.tags.forEach { put(it) } })
         val encrypted = crypto.encrypt(json.toString(), Crypto.contextAad("note-record", note.id))
         try {
             AtomicFileIO.writeBytes(target, encrypted)
@@ -320,3 +435,9 @@ class NoteRepository(context: Context, private val crypto: Crypto) {
         check(AtomicFileIO.delete(file)) { "Не удалось удалить заметку из хранилища." }
     }
 }
+
+
+internal fun normalizeNoteSearchText(value: String): String = java.text.Normalizer.normalize(
+    value.lowercase(java.util.Locale.ROOT).replace('ё', 'е'),
+    java.text.Normalizer.Form.NFKC
+).trim()

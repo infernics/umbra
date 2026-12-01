@@ -13,6 +13,7 @@ The following direct runtime dependencies are distributed under Apache License 2
 - AndroidX Biometric (`androidx.biometric:biometric:1.1.0`)
 - AndroidX Lifecycle Runtime Compose and KTX (`2.8.7`)
 - AndroidX CameraX Core, Video, Camera2, Lifecycle and View (`1.5.3`)
+- AndroidX Media3 ExoPlayer and UI (`1.5.1`)
 - Jetpack Compose UI and UI Tooling Preview, Material 3 and Material Icons Extended (Compose BOM `2024.09.00`)
 - Kotlin standard library and Kotlin Android runtime components
 - Kotlin Coroutines Android (`org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1`)

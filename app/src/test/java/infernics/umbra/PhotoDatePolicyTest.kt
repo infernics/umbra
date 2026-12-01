@@ -43,6 +43,15 @@ class PhotoDatePolicyTest {
     }
 
     @Test
+    fun fileSearchMatchesMimeTypeExtensionAndLocalizedKind() {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse("2024-08-12")!!.time
+        assertTrue(PhotoDatePolicy.matchesFile("Holiday.MP4", "video/mp4", timestamp, "видео"))
+        assertTrue(PhotoDatePolicy.matchesFile("report.PDF", "application/pdf", timestamp, "pdf"))
+        assertTrue(PhotoDatePolicy.matchesFile("track.mp3", "audio/mpeg", timestamp, "аудио"))
+        assertFalse(PhotoDatePolicy.matchesFile("report.PDF", "application/pdf", timestamp, "видео"))
+    }
+
+    @Test
     fun sourceDateCanRemainDifferentFromImportDate() {
         val capture = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse("2024-03-12")!!.time
         val imported = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse("2024-08-12")!!.time

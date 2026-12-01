@@ -24,16 +24,35 @@ internal object PhotoDatePolicy {
         SimpleDateFormat("d MMMM yyyy", Locale.forLanguageTag("ru")).format(Date(timestampMillis))
 
     fun matches(name: String, timestampMillis: Long, rawQuery: String): Boolean {
-        val query = rawQuery.trim().lowercase(Locale.ROOT)
+        val query = normalizeNoteSearchText(rawQuery)
         if (query.isEmpty()) return true
-        if (name.lowercase(Locale.ROOT).contains(query)) return true
+        if (normalizeNoteSearchText(name).contains(query)) return true
         val date = Date(timestampMillis)
         val formats = listOf(
             "dd.MM.yyyy", "d.M.yyyy", "d MMMM yyyy", "d MMM yyyy", "yyyy-MM-dd", "dd.MM"
         )
         return formats.any { pattern ->
-            SimpleDateFormat(pattern, Locale.forLanguageTag("ru")).format(date).lowercase(Locale.ROOT).contains(query)
+            normalizeNoteSearchText(SimpleDateFormat(pattern, Locale.forLanguageTag("ru")).format(date)).contains(query)
         }
+    }
+
+    fun matchesFile(name: String, mimeType: String, timestampMillis: Long, rawQuery: String): Boolean {
+        val query = normalizeNoteSearchText(rawQuery)
+        if (query.isBlank()) return true
+        if (matches(name, timestampMillis, rawQuery)) return true
+        val extension = name.substringAfterLast('.', "")
+        val mime = mimeType.lowercase(Locale.ROOT)
+        val kindLabels = buildList {
+            when {
+                mime.startsWith("image/") -> addAll(listOf("фото", "изображение", "картинка"))
+                mime.startsWith("video/") || (!mime.startsWith("audio/") && extension.lowercase(Locale.ROOT) in setOf("mp4", "mkv", "webm", "mov", "m4v")) -> addAll(listOf("видео", "ролик"))
+                mime.startsWith("audio/") || extension.lowercase(Locale.ROOT) in setOf("mp3", "aac", "m4a", "wav", "ogg", "flac", "amr", "oga", "opus", "3gp") -> addAll(listOf("аудио", "звук", "запись"))
+                extension.lowercase(Locale.ROOT) in setOf("pdf", "txt", "docx", "rtf") -> addAll(listOf("документ", "текст"))
+            }
+        }
+        return normalizeNoteSearchText(extension).contains(query) ||
+            normalizeNoteSearchText(mime).contains(query) ||
+            kindLabels.any { normalizeNoteSearchText(it).contains(query) }
     }
 
     

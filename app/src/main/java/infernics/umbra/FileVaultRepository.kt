@@ -34,7 +34,8 @@ data class VaultFile(
     
     val dateTakenAt: Long? = null,
     
-    val photoDateResolved: Boolean = false
+    val photoDateResolved: Boolean = false,
+    val playbackPositionMs: Long = 0L
 )
 
 data class VaultImportResult(
@@ -89,7 +90,8 @@ class FileVaultRepository(
                     file.name.startsWith("$cachePrefix-date-") ||
                     file.name.startsWith("$cachePrefix-playback-") ||
                     file.name.startsWith("$cachePrefix-transfer-") ||
-                    file.name.startsWith("$cachePrefix-video-")
+                    file.name.startsWith("$cachePrefix-video-") ||
+                    file.name.startsWith("$cachePrefix-document-")
             }?.forEach(::overwriteAndDelete)
             cleanupOrphans()
         }
@@ -756,7 +758,7 @@ class FileVaultRepository(
 
     fun preparePlaybackFile(id: String): File = StorageGate.withAccess(generation) {
         val item = readMetadata(id)
-        require(item.isAudioLike()) { "Файл не является аудиозаписью." }
+        require(item.isAudioLike() || item.isVideoLike()) { "Файл не является аудио- или видеофайлом." }
         migrateLegacyStream(item)
         val encrypted = dataFile(id)
         check(encrypted.isFile && encrypted.length() > 0L) { "Аудиофайл не найден." }
@@ -777,6 +779,56 @@ class FileVaultRepository(
             overwriteAndDelete(temporary)
             throw error
         }
+    }
+
+    fun prepareDocumentFile(id: String): File = StorageGate.withAccess(generation) {
+        val item = readMetadata(id)
+        require(item.isDocumentLike()) { "Формат документа не поддерживается." }
+        migrateLegacyStream(item)
+        val encrypted = dataFile(id)
+        check(encrypted.isFile && encrypted.length() > 0L) { "Документ не найден." }
+        val temporary = File.createTempFile("$cachePrefix-document-", ".tmp", context.cacheDir)
+        runCatching { Os.chmod(temporary.absolutePath, 0x180) }
+        try {
+            val size = encrypted.inputStream().use { input ->
+                temporary.outputStream().use { output ->
+                    crypto.decryptStream(input, output, Crypto.contextAad("file-data", id)).also { output.fd.sync() }
+                }
+            }
+            check(size == item.sizeBytes && temporary.length() == item.sizeBytes) {
+                "Проверка целостности документа не пройдена."
+            }
+            temporary
+        } catch (error: Exception) {
+            overwriteAndDelete(temporary)
+            throw error
+        }
+    }
+
+    /** Builds a small encrypted-chunk index for random-access playback without a plaintext disk copy. */
+    fun buildVideoStreamIndex(id: String): List<EncryptedStreamChunk> = StorageGate.withAccess(generation) {
+        val item = readMetadata(id)
+        require(item.isVideoLike()) { "Файл не является видео." }
+        migrateLegacyStream(item)
+        RandomAccessFile(dataFile(id), "r").use { encrypted ->
+            crypto.buildStreamChunkIndex(encrypted, Crypto.contextAad("file-data", id), item.sizeBytes)
+        }
+    }
+
+    /** Decrypts only the requested authenticated chunk; returned bytes belong to the caller to wipe. */
+    fun decryptVideoChunk(id: String, chunk: EncryptedStreamChunk): ByteArray = StorageGate.withAccess(generation) {
+        val item = readMetadata(id)
+        require(item.isVideoLike()) { "Файл не является видео." }
+        RandomAccessFile(dataFile(id), "r").use { encrypted ->
+            crypto.decryptStreamChunk(encrypted, chunk, Crypto.contextAad("file-data", id))
+        }
+    }
+
+    fun updatePlaybackPosition(id: String, positionMs: Long) = StorageGate.withAccess(generation) {
+        val item = readMetadata(id)
+        if (!item.isVideoLike()) return@withAccess
+        val updated = item.copy(playbackPositionMs = positionMs.coerceAtLeast(0L))
+        writeMetadataAtomically(updated)
     }
 
     fun deletePlaybackFile(file: File) {
@@ -927,7 +979,8 @@ class FileVaultRepository(
             sizeBytes = sizeBytes,
             addedAt = json.optLong("addedAt", 0L),
             dateTakenAt = if (json.has("dateTakenAt") && !json.isNull("dateTakenAt")) json.optLong("dateTakenAt") else null,
-            photoDateResolved = json.optBoolean("photoDateResolved", json.has("dateTakenAt"))
+            photoDateResolved = json.optBoolean("photoDateResolved", json.has("dateTakenAt")),
+            playbackPositionMs = json.optLong("playbackPositionMs", 0L).coerceAtLeast(0L)
         ).also { item ->
             if (legacy) runCatching { writeMetadataAtomically(item) }
             runCatching { recoverCompletedMigration(item) }
@@ -941,6 +994,7 @@ class FileVaultRepository(
         .put("sizeBytes", item.sizeBytes)
         .put("addedAt", item.addedAt)
         .put("photoDateResolved", item.photoDateResolved)
+        .put("playbackPositionMs", item.playbackPositionMs)
         .apply { item.dateTakenAt?.let { put("dateTakenAt", it) } }
         .toString()
 
@@ -1100,8 +1154,8 @@ class FileVaultRepository(
         
         fun cleanupAbandonedTemporaryFiles(context: Context) {
             val prefixes = listOf(
-                "umbra-export-", "umbra-thumbnail-", "umbra-date-", "umbra-migration-", "umbra-playback-", "umbra-transfer-",
-                "media-export-", "media-thumbnail-", "media-date-", "media-migration-", "media-playback-", "media-transfer-"
+                "umbra-export-", "umbra-thumbnail-", "umbra-date-", "umbra-migration-", "umbra-playback-", "umbra-transfer-", "umbra-document-",
+                "media-export-", "media-thumbnail-", "media-date-", "media-migration-", "media-playback-", "media-transfer-", "media-document-"
             )
             context.cacheDir.listFiles { file -> prefixes.any { prefix -> file.name.startsWith(prefix) } }
                 ?.forEach(::overwriteAndDeleteTemporary)
@@ -1138,6 +1192,25 @@ class FileVaultRepository(
 
 internal fun VaultFile.isAudioLike(): Boolean {
     val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-    return mimeType.lowercase(Locale.ROOT).startsWith("audio/") ||
-        extension in setOf("mp3", "aac", "m4a", "wav", "ogg", "oga", "opus", "flac", "amr", "3gp")
+    val mime = mimeType.lowercase(Locale.ROOT)
+    if (mime.startsWith("audio/")) return true
+    if (mime.startsWith("video/") || mime.startsWith("image/")) return false
+    return extension in setOf("mp3", "aac", "m4a", "wav", "ogg", "oga", "opus", "flac", "amr", "3gp")
+}
+
+
+internal fun VaultFile.isVideoLike(): Boolean {
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    val mime = mimeType.lowercase(Locale.ROOT)
+    if (mime.startsWith("video/")) return true
+    if (mime.startsWith("audio/")) return false
+    return extension in setOf("mp4", "mkv", "webm", "mov", "m4v")
+}
+
+internal fun VaultFile.isDocumentLike(): Boolean {
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    val mime = mimeType.lowercase(Locale.ROOT)
+    if (mime.startsWith("audio/") || mime.startsWith("video/") || mime.startsWith("image/")) return false
+    return extension in setOf("pdf", "txt", "docx", "rtf") ||
+        mime in setOf("application/pdf", "text/plain", "application/rtf", "text/rtf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 }

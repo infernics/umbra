@@ -8,6 +8,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.InputChip
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Mic
@@ -1023,6 +1025,7 @@ private fun NotesHomeScreen(
     val repository = remember(crypto) { NoteRepository(context, crypto) }
     val scope = rememberCoroutineScope()
     var notes by remember { mutableStateOf<List<Note>>(emptyList()) }
+    var folders by remember { mutableStateOf<List<NoteFolder>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Note?>(null) }
     var editingIsNew by remember { mutableStateOf(true) }
@@ -1033,6 +1036,7 @@ private fun NotesHomeScreen(
 
     suspend fun reload() {
         notes = withContext(Dispatchers.IO) { repository.loadAll() }
+        folders = withContext(Dispatchers.IO) { repository.loadFolders() }
         loaded = true
     }
     LaunchedEffect(crypto) { reload() }
@@ -1123,6 +1127,7 @@ private fun NotesHomeScreen(
     if (current != null) {
         NoteEditorScreen(
             note = current,
+            folders = folders,
             isNew = editingIsNew,
             onAutoSave = { changed, complete -> NoteSaveQueue.save(repository, changed, complete) },
             onFinish = { finalNote, complete ->
@@ -1149,12 +1154,52 @@ private fun NotesHomeScreen(
         NotesListScreen(
             crypto = crypto,
             notes = notes,
+            folders = folders,
             loaded = loaded,
-            onNew = {
+            onCreateFolder = { name ->
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { repository.createFolder(name) } }
+                        .onFailure { Toast.makeText(context, it.message ?: "Не удалось создать папку.", Toast.LENGTH_LONG).show() }
+                    folders = withContext(Dispatchers.IO) { repository.loadFolders() }
+                }
+            },
+            onRenameFolder = { id, name ->
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { repository.renameFolder(id, name) } }
+                        .onFailure { Toast.makeText(context, it.message ?: "Не удалось переименовать папку.", Toast.LENGTH_LONG).show() }
+                    folders = withContext(Dispatchers.IO) { repository.loadFolders() }
+                }
+            },
+            onDeleteFolder = { id ->
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { repository.deleteFolder(id) } }
+                        .onFailure { Toast.makeText(context, it.message ?: "Не удалось удалить папку.", Toast.LENGTH_LONG).show() }
+                    reload()
+                }
+            },
+            onMoveNotesToFolder = { ids, folderId ->
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { repository.moveNotesToFolder(ids, folderId) } }
+                        .onFailure { Toast.makeText(context, it.message ?: "Не удалось переместить заметки.", Toast.LENGTH_LONG).show() }
+                    reload()
+                }
+            },
+            onRenameTag = { oldName, newName ->
+                scope.launch {
+                    runCatching { withContext(Dispatchers.IO) { repository.renameTag(oldName, newName) } }
+                        .onFailure { Toast.makeText(context, it.message ?: "Не удалось переименовать тег.", Toast.LENGTH_LONG).show() }
+                    reload()
+                }
+            },
+            onDeleteTag = { name ->
+                scope.launch { withContext(Dispatchers.IO) { repository.deleteTag(name) }; reload() }
+            },
+            onNew = { folderId ->
                 editing = Note(
                     kind = NoteKind.NOTE,
                     checklist = emptyList(),
-                    blocks = listOf(DocumentBlock())
+                    blocks = listOf(DocumentBlock()),
+                    folderId = folderId
                 )
                 editingIsNew = true
             },
@@ -1203,8 +1248,15 @@ private fun NotesHomeScreen(
 private fun NotesListScreen(
     crypto: Crypto,
     notes: List<Note>,
+    folders: List<NoteFolder>,
     loaded: Boolean,
-    onNew: () -> Unit,
+    onCreateFolder: (String) -> Unit,
+    onRenameFolder: (String, String) -> Unit,
+    onDeleteFolder: (String) -> Unit,
+    onMoveNotesToFolder: (Set<String>, String?) -> Unit,
+    onRenameTag: (String, String) -> Unit,
+    onDeleteTag: (String) -> Unit,
+    onNew: (String?) -> Unit,
     onOpen: (Note) -> Unit,
     onReorder: (String, String) -> Unit,
     onDeleteSelected: (Set<String>, (Result<Unit>) -> Unit) -> Unit,
@@ -1225,6 +1277,97 @@ private fun NotesListScreen(
     val selectionMode = selectedNoteIds.isNotEmpty()
     val reorderCallback by rememberUpdatedState(onReorder)
     val lockCallback by rememberUpdatedState(onLock)
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFolderId by remember { mutableStateOf<String?>(null) }
+    var selectedTags by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var tagMatchMode by remember { mutableStateOf(NoteTagMatchMode.ANY) }
+    var showCreateFolder by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var folderToManage by remember { mutableStateOf<NoteFolder?>(null) }
+    var folderRenameValue by remember { mutableStateOf("") }
+    var showMoveFolderDialog by remember { mutableStateOf(false) }
+    var tagToManage by remember { mutableStateOf<String?>(null) }
+    var tagRenameValue by remember { mutableStateOf("") }
+    val folderNames = remember(folders) { folders.associate { it.id to it.name } }
+    val allTags = remember(notes) { notes.filterNot(::isNotePinProtected).flatMap { it.tags }.distinctBy { normalizeNoteSearchText(it) }.sortedBy { normalizeNoteSearchText(it) } }
+    var visibleNotes by remember { mutableStateOf(notes) }
+    val canReorder = searchQuery.isBlank() && selectedFolderId == null && selectedTags.isEmpty()
+    LaunchedEffect(notes, searchQuery, selectedFolderId, selectedTags, tagMatchMode, folderNames) {
+        delay(120)
+        visibleNotes = withContext(Dispatchers.Default) {
+            filterNotes(notes, searchQuery, selectedFolderId, selectedTags, tagMatchMode, folderNames)
+        }
+    }
+
+    if (showCreateFolder) AlertDialog(
+        onDismissRequest = { showCreateFolder = false; newFolderName = "" },
+        title = { Text("Новая папка") },
+        text = {
+            OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it.take(48) },
+                singleLine = true, label = { Text("Название") })
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val name = newFolderName.trim()
+                if (name.isNotBlank()) onCreateFolder(name)
+                showCreateFolder = false; newFolderName = ""
+            }, enabled = newFolderName.isNotBlank()) { Text("Создать") }
+        },
+        dismissButton = { TextButton(onClick = { showCreateFolder = false; newFolderName = "" }) { Text("Отмена") } }
+    )
+
+    folderToManage?.let { folder -> AlertDialog(
+        onDismissRequest = { folderToManage = null },
+        title = { Text("Папка") },
+        text = {
+            OutlinedTextField(value = folderRenameValue, onValueChange = { folderRenameValue = it.take(48) },
+                singleLine = true, label = { Text("Название") })
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (folderRenameValue.isNotBlank()) onRenameFolder(folder.id, folderRenameValue)
+                folderToManage = null
+            }, enabled = folderRenameValue.isNotBlank()) { Text("Переименовать") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { onDeleteFolder(folder.id); if (selectedFolderId == folder.id) selectedFolderId = null; folderToManage = null }) { Text("Удалить") }
+                TextButton(onClick = { folderToManage = null }) { Text("Закрыть") }
+            }
+        }
+    ) }
+
+    tagToManage?.let { tag -> AlertDialog(
+        onDismissRequest = { tagToManage = null },
+        title = { Text("Тег #$tag") },
+        text = { OutlinedTextField(value = tagRenameValue, onValueChange = { tagRenameValue = it.take(32) }, singleLine = true, label = { Text("Новое название") }) },
+        confirmButton = { TextButton(onClick = {
+            if (tagRenameValue.isNotBlank()) {
+                val replacement = tagRenameValue.trim().removePrefix("#")
+                onRenameTag(tag, replacement)
+                if (tag in selectedTags) selectedTags = (selectedTags - tag) + replacement
+            }
+            tagToManage = null
+        }, enabled = tagRenameValue.isNotBlank()) { Text("Переименовать") } },
+        dismissButton = { Row {
+            TextButton(onClick = { onDeleteTag(tag); selectedTags = selectedTags - tag; tagToManage = null }) { Text("Удалить") }
+            TextButton(onClick = { tagToManage = null }) { Text("Закрыть") }
+        } }
+    ) }
+
+    if (showMoveFolderDialog) AlertDialog(
+        onDismissRequest = { showMoveFolderDialog = false },
+        title = { Text("Переместить заметки") },
+        text = {
+            Column {
+                TextButton(onClick = { onMoveNotesToFolder(selectedNoteIds, null); selectedNoteIds = emptySet(); showMoveFolderDialog = false }) { Text("Без папки") }
+                folders.forEach { folder ->
+                    TextButton(onClick = { onMoveNotesToFolder(selectedNoteIds, folder.id); selectedNoteIds = emptySet(); showMoveFolderDialog = false }) { Text(folder.name) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showMoveFolderDialog = false }) { Text("Закрыть") } }
+    )
 
     if (confirmDeleteSelection) {
         AlertDialog(
@@ -1271,10 +1414,16 @@ private fun NotesListScreen(
                 },
                 actions = {
                     if (selectionMode) {
+                        IconButton(onClick = { showMoveFolderDialog = true }) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = "Переместить заметки в папку")
+                        }
                         IconButton(onClick = { confirmDeleteSelection = true }) {
                             Icon(Icons.Default.Delete, contentDescription = "Удалить выбранные заметки")
                         }
                     } else {
+                        IconButton(onClick = { showCreateFolder = true }) {
+                            Icon(Icons.Default.CreateNewFolder, contentDescription = "Создать папку")
+                        }
                         IconButton(onClick = {
                             hideNotePreviews = !hideNotePreviews
                             AppPreferences.setNotePreviewsHidden(context, hideNotePreviews)
@@ -1315,7 +1464,7 @@ private fun NotesListScreen(
                     if (!selectionMode || audioRecording) {
                         AudioRecordingControl(crypto = crypto, storageDirectoryName = "file_vault")
                     }
-                    FloatingActionButton(onClick = onNew) {
+                    FloatingActionButton(onClick = { onNew(selectedFolderId?.takeUnless { it == "__unfiled__" }) }) {
                         Icon(Icons.Default.Add, contentDescription = "Создать")
                     }
                 }
@@ -1338,13 +1487,58 @@ private fun NotesListScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall)
                 }
-                else -> LazyColumn(
+                else -> Column(Modifier.fillMaxSize()) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                        singleLine = true,
+                        placeholder = { Text("Поиск по заметкам, тегам и папкам") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = { if (searchQuery.isNotBlank()) IconButton(onClick = { searchQuery = "" }) { Icon(Icons.Default.Close, contentDescription = "Очистить") } }
+                    )
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        FilterChip(selected = selectedFolderId == null, onClick = { selectedFolderId = null }, label = { Text("Все (${notes.size})") })
+                        FilterChip(selected = selectedFolderId == "__unfiled__", onClick = { selectedFolderId = "__unfiled__" }, label = { Text("Без папки (${notes.count { it.folderId == null && !isNotePinProtected(it) }})") })
+                        folders.forEach { folder ->
+                            Box {
+                                FilterChip(selected = selectedFolderId == folder.id, onClick = { selectedFolderId = folder.id }, label = { Text("${folder.name} (${notes.count { it.folderId == folder.id && !isNotePinProtected(it) }})") })
+                                Box(Modifier.matchParentSize().combinedClickable(onClick = { selectedFolderId = folder.id }, onLongClick = { folderRenameValue = folder.name; folderToManage = folder }))
+                            }
+                        }
+                    }
+                    if (allTags.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            allTags.forEach { tag ->
+                                Box {
+                                    FilterChip(selected = tag in selectedTags, onClick = { selectedTags = if (tag in selectedTags) selectedTags - tag else selectedTags + tag }, label = { Text("#$tag") })
+                                    Box(Modifier.matchParentSize().combinedClickable(onClick = { selectedTags = if (tag in selectedTags) selectedTags - tag else selectedTags + tag }, onLongClick = { tagRenameValue = tag; tagToManage = tag }))
+                                }
+                            }
+                            TextButton(onClick = { tagMatchMode = if (tagMatchMode == NoteTagMatchMode.ANY) NoteTagMatchMode.ALL else NoteTagMatchMode.ANY }) {
+                                Text(if (tagMatchMode == NoteTagMatchMode.ANY) "ИЛИ" else "И")
+                            }
+                        }
+                    }
+                    if (searchQuery.isNotBlank() || selectedFolderId != null || selectedTags.isNotEmpty()) {
+                        Text(
+                            "Найдено заметок: ${visibleNotes.size}",
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                    if (visibleNotes.isEmpty()) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Ничего не найдено", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    items(notes, key = { it.id }) { note ->
+                    items(visibleNotes, key = { it.id }) { note ->
                         Card(
                             modifier = Modifier
                                 .animateItem()
@@ -1389,23 +1583,31 @@ private fun NotesListScreen(
                                         )
                                         .padding(horizontal = 16.dp, vertical = 14.dp)
                                 ) {
-                                    Text(
-                                        if (isNotePinProtected(note)) "Защищённая заметка"
-                                        else note.title.ifBlank { "Без названия" },
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    val preview = note.blocks
-                                        .asSequence()
-                                        .filter { it.type == DocumentBlockType.PARAGRAPH }
-                                        .map { it.text.trim() }
-                                        .filter { it.isNotBlank() }
-                                        .joinToString(" · ")
-                                        .ifBlank { note.body.trim() }
-                                    if (preview.isNotBlank() && !hideNotePreviews && !isNotePinProtected(note)) {
+                                    val pinProtected = isNotePinProtected(note)
+                                    val titleContent = if (pinProtected) buildAnnotatedString { append("Защищённая заметка") }
+                                        else highlightedNoteText(note.title.ifBlank { "Без названия" }, searchQuery, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Text(titleContent, style = MaterialTheme.typography.titleMedium)
+                                    val previewCandidates = note.blocks.map { it.text.trim() }.filter { it.isNotBlank() } + note.body.trim().takeIf { it.isNotBlank() }.orEmpty()
+                                    val normalizedQuery = normalizeNoteSearchText(searchQuery)
+                                    val preview = if (normalizedQuery.isNotBlank()) {
+                                        previewCandidates.firstOrNull { normalizeNoteSearchText(it).contains(normalizedQuery) }
+                                            ?: previewCandidates.firstOrNull().orEmpty()
+                                    } else previewCandidates.joinToString(" · ")
+                                    if (preview.isNotBlank() && !hideNotePreviews && !pinProtected) {
                                         Spacer(Modifier.height(5.dp))
-                                        Text(preview, maxLines = 2,
+                                        Text(highlightedNoteText(preview, searchQuery, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer), maxLines = 2,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                    val folderLabel = note.folderId?.let { folderNames[it] }
+                                    if (!isNotePinProtected(note) && (folderLabel != null || note.tags.isNotEmpty())) {
+                                        Spacer(Modifier.height(7.dp))
+                                        Text(
+                                            buildList { folderLabel?.let { add("📁 $it") }; note.tags.take(3).forEach { add("#$it") } }.joinToString("  ·  "),
+                                            maxLines = 1,
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
                                     }
                                     Spacer(Modifier.height(8.dp))
                                     Text(
@@ -1414,7 +1616,7 @@ private fun NotesListScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                if (!selectionMode) Box(
+                                if (!selectionMode && canReorder) Box(
                                     modifier = Modifier
                                         .size(52.dp)
                                         .pointerInput(note.id) {
@@ -1472,7 +1674,17 @@ private fun NotesListScreen(
                         }
                     }
                 }
+                }
             }
+        }
+    }
+}
+
+private fun highlightedNoteText(source: String, query: String, background: Color, foreground: Color): AnnotatedString = buildAnnotatedString {
+    append(source)
+    findNoteMatchRanges(source, query).forEach { range ->
+        if (range.first >= 0 && range.last < source.length) {
+            addStyle(SpanStyle(background = background, color = foreground, fontWeight = FontWeight.SemiBold), range.first, range.last + 1)
         }
     }
 }
@@ -2256,10 +2468,11 @@ internal fun splitEditorBlockOnEnter(
     return EditorBlockSplit(splitBlocks, targetIndex, targetOffset)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun NoteEditorScreen(
     note: Note,
+    folders: List<NoteFolder>,
     isNew: Boolean,
     onAutoSave: (Note, (Result<Unit>) -> Unit) -> Unit,
     onFinish: (Note?, (Result<Unit>) -> Unit) -> Unit,
@@ -2269,6 +2482,10 @@ private fun NoteEditorScreen(
     var noteColorArgb by remember(note.id) { mutableStateOf(note.colorArgb) }
     var notePinSalt by remember(note.id) { mutableStateOf(note.pinSalt) }
     var notePinHash by remember(note.id) { mutableStateOf(note.pinHash) }
+    var noteFolderId by remember(note.id) { mutableStateOf(note.folderId) }
+    var noteTags by remember(note.id) { mutableStateOf(note.tags) }
+    var tagInput by remember(note.id) { mutableStateOf("") }
+    var showFolderMenu by remember(note.id) { mutableStateOf(false) }
     var showNotePinDialog by remember(note.id) { mutableStateOf(false) }
     var notePinFirst by remember(note.id) { mutableStateOf("") }
     var notePinSecond by remember(note.id) { mutableStateOf("") }
@@ -2525,7 +2742,9 @@ private fun NoteEditorScreen(
             updatedAt = if (hasBeenEdited) editedAt else note.updatedAt,
             colorArgb = noteColorArgb,
             pinSalt = notePinSalt,
-            pinHash = notePinHash
+            pinHash = notePinHash,
+            folderId = noteFolderId,
+            tags = noteTags.distinctBy { normalizeNoteSearchText(it) }
         )
     }
 
@@ -2795,10 +3014,50 @@ private fun NoteEditorScreen(
                     inner()
                 } }
             )
-            Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(dateLabel, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 Text("  |  ${russianCharacterCount(characterCount)}", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    TextButton(onClick = { showFolderMenu = true }) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(folders.firstOrNull { it.id == noteFolderId }?.name ?: "Без папки")
+                    }
+                    DropdownMenu(expanded = showFolderMenu, onDismissRequest = { showFolderMenu = false }) {
+                        DropdownMenuItem(text = { Text("Без папки") }, onClick = { noteFolderId = null; markDirty(); showFolderMenu = false })
+                        folders.forEach { folder -> DropdownMenuItem(text = { Text(folder.name) }, onClick = { noteFolderId = folder.id; markDirty(); showFolderMenu = false }) }
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                Text("Теги", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+            }
+            if (noteTags.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    noteTags.forEach { tag ->
+                        InputChip(selected = true, onClick = { noteTags = noteTags - tag; markDirty() }, label = { Text("#$tag") }, trailingIcon = { Icon(Icons.Default.Close, contentDescription = "Удалить тег", modifier = Modifier.size(14.dp)) })
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = tagInput,
+                    onValueChange = { tagInput = it.take(32) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("Добавить тег") }
+                )
+                IconButton(onClick = {
+                    val clean = tagInput.trim().removePrefix("#")
+                    if (clean.isNotBlank() && noteTags.none { normalizeNoteSearchText(it) == normalizeNoteSearchText(clean) }) {
+                        noteTags = noteTags + clean
+                        markDirty()
+                    }
+                    tagInput = ""
+                }, enabled = tagInput.trim().isNotBlank()) { Icon(Icons.Default.Add, contentDescription = "Добавить тег") }
+            }
+            Spacer(Modifier.height(10.dp))
 
             Column(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 420.dp),
@@ -4311,6 +4570,8 @@ private fun FileVaultScreenContent(
     var pendingExport by remember { mutableStateOf<VaultFile?>(null) }
     var deleteTarget by remember { mutableStateOf<VaultFile?>(null) }
     var previewTarget by remember { mutableStateOf<VaultFile?>(null) }
+    var documentTarget by remember { mutableStateOf<VaultFile?>(null) }
+    var videoTarget by remember { mutableStateOf<VaultFile?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectionMode by remember { mutableStateOf(false) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
@@ -4820,14 +5081,25 @@ private fun FileVaultScreenContent(
             onDelete = { previewTarget = null; deleteTarget = item }
         )
     }
+    documentTarget?.let { item ->
+        VaultDocumentViewerDialog(item = item, repository = repository, onDismiss = { documentTarget = null })
+    }
+    videoTarget?.let { item ->
+        VaultVideoPlayerDialog(
+            item = item,
+            repository = repository,
+            onPositionSaved = { position -> files = files.map { if (it.id == item.id) it.copy(playbackPositionMs = position) else it } },
+            onDismiss = { videoTarget = null }
+        )
+    }
 
     val imageFiles = files.filter { it.isImageFile() }
     val otherFiles = files.filterNot { it.isImageFile() }
     val filteredImageFiles = imageFiles.filter { item ->
-        PhotoDatePolicy.matches(item.name, item.dateTakenAt ?: item.addedAt, searchQuery)
+        PhotoDatePolicy.matchesFile(item.name, item.mimeType, item.dateTakenAt ?: item.addedAt, searchQuery)
     }
     val filteredOtherFiles = otherFiles.filter { item ->
-        PhotoDatePolicy.matches(item.name, item.addedAt, searchQuery)
+        PhotoDatePolicy.matchesFile(item.name, item.mimeType, item.addedAt, searchQuery)
     }
     val imageGroups = filteredImageFiles
         .groupBy { item -> PhotoDatePolicy.dayKey(item.dateTakenAt ?: item.addedAt) }
@@ -4885,7 +5157,7 @@ private fun FileVaultScreenContent(
                             }) {
                                 Icon(
                                     if (showSearch) Icons.Default.Close else Icons.Default.Search,
-                                    contentDescription = if (showSearch) "Закрыть поиск" else "Поиск по названию или дате"
+                                    contentDescription = if (showSearch) "Закрыть поиск" else "Поиск по названию, типу или дате"
                                 )
                             }
                         }
@@ -4992,8 +5264,8 @@ private fun FileVaultScreenContent(
                     onValueChange = { searchQuery = it },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
                     singleLine = true,
-                    label = { Text("Название или дата") },
-                    placeholder = { Text("Например, 12.08.2026") },
+                    label = { Text("Название, тип или дата") },
+                    placeholder = { Text("Например, видео, PDF или 12.08.2026") },
                     trailingIcon = {
                         if (searchQuery.isNotEmpty()) {
                             IconButton(onClick = { searchQuery = "" }) {
@@ -5097,6 +5369,14 @@ private fun FileVaultScreenContent(
                             onLongSelect = { toggleSelection(item.id) },
                             onExport = { requestExport(item) },
                             onDelete = { deleteTarget = item },
+                            onOpen = {
+                                when {
+                                    item.isVideoLike() -> videoTarget = item
+                                    item.isDocumentLike() -> documentTarget = item
+                                    item.isAudioLike() -> togglePlayback(item)
+                                    else -> message = "Для этого формата встроенный просмотр пока не поддерживается."
+                                }
+                            },
                             onPlay = { togglePlayback(item) },
                             isPlaying = playingFileId == item.id && !playbackPaused
                         )
@@ -5189,12 +5469,13 @@ private fun VaultDocumentRow(
     onLongSelect: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
+    onOpen: () -> Unit,
     onPlay: () -> Unit,
     isPlaying: Boolean
 ) {
     Card(
         modifier = Modifier.fillMaxWidth().combinedClickable(
-            onClick = { if (selectionMode) onToggleSelection() },
+            onClick = { if (selectionMode) onToggleSelection() else onOpen() },
             onLongClick = onLongSelect
         ),
         border = BorderStroke(
@@ -5225,11 +5506,11 @@ private fun VaultDocumentRow(
                 )
             }
             if (!selectionMode) {
-                if (item.isAudioLike()) {
-                    IconButton(onClick = onPlay) {
+                if (item.isAudioLike() || item.isVideoLike()) {
+                    IconButton(onClick = if (item.isVideoLike()) onOpen else onPlay) {
                         Icon(
-                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Приостановить воспроизведение" else "Воспроизвести аудио"
+                            if (item.isAudioLike() && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (item.isVideoLike()) "Воспроизвести видео" else if (isPlaying) "Приостановить воспроизведение" else "Воспроизвести аудио"
                         )
                     }
                 }
