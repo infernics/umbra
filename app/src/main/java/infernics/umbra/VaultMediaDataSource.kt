@@ -39,7 +39,7 @@ internal class VaultMediaDataSource(
             val indexedSize = chunks.lastOrNull()?.let { it.plainStart + it.plainLength } ?: 0L
             if (indexedSize != expectedSize) throw IOException("Размер зашифрованного видео не совпадает с метаданными.")
             currentPosition = dataSpec.position
-            bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET) {
+            bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
                 expectedSize - dataSpec.position
             } else minOf(dataSpec.length, expectedSize - dataSpec.position)
             openedUri = dataSpec.uri

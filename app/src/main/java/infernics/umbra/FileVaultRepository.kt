@@ -806,7 +806,7 @@ class FileVaultRepository(
     }
 
     /** Builds a small encrypted-chunk index for random-access playback without a plaintext disk copy. */
-    fun buildVideoStreamIndex(id: String): List<EncryptedStreamChunk> = StorageGate.withAccess(generation) {
+    internal fun buildVideoStreamIndex(id: String): List<EncryptedStreamChunk> = StorageGate.withAccess(generation) {
         val item = readMetadata(id)
         require(item.isVideoLike()) { "Файл не является видео." }
         migrateLegacyStream(item)
@@ -816,7 +816,7 @@ class FileVaultRepository(
     }
 
     /** Decrypts only the requested authenticated chunk; returned bytes belong to the caller to wipe. */
-    fun decryptVideoChunk(id: String, chunk: EncryptedStreamChunk): ByteArray = StorageGate.withAccess(generation) {
+    internal fun decryptVideoChunk(id: String, chunk: EncryptedStreamChunk): ByteArray = StorageGate.withAccess(generation) {
         val item = readMetadata(id)
         require(item.isVideoLike()) { "Файл не является видео." }
         RandomAccessFile(dataFile(id), "r").use { encrypted ->
