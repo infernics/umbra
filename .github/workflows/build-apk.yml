@@ -121,7 +121,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/alpha-')
         uses: actions/upload-artifact@v7
         with:
-          name: umbra-alpha-1.4.41-alpha.1-${{ github.run_number }}
+          name: umbra-alpha-1.5.0-alpha.1-${{ github.run_number }}
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/release/app-release.apk.sha256
@@ -139,5 +139,5 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/app-release.apk.sha256 --clobber
           else
-            gh release create "$GITHUB_REF_NAME" app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/app-release.apk.sha256 --prerelease --title "Umbra 1.4.41 Alpha 1" --notes "Umbra 1.4.41 Alpha 1: fixes Backspace at paragraph boundaries in the note editor. This APK is signed with the project's dedicated release key."
+            gh release create "$GITHUB_REF_NAME" app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/app-release.apk.sha256 --prerelease --title "Umbra 1.5.0 Alpha 1" --notes "Umbra 1.5.0 Alpha 1: folders and tags for notes, improved local search, built-in document viewing and encrypted-stream video playback. This APK is signed with the project's dedicated release key."
           fi
