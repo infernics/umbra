@@ -15,6 +15,19 @@ import org.junit.Test
 
 class NoteEditorTextLogicTest {
     @Test
+    fun imeBackspaceAtParagraphBoundaryIsRecognizedForEmptyAndNonEmptyBlocks() {
+        val emptyPrevious = TextFieldValue("", selection = TextRange(0))
+        val emptyIncoming = TextFieldValue("", selection = TextRange(0))
+        assertTrue(isEditorBoundaryBackspace(emptyPrevious, emptyIncoming))
+
+        val textPrevious = TextFieldValue("Следующая строка", selection = TextRange(0))
+        val textIncoming = TextFieldValue("Следующая строка", selection = TextRange(0))
+        assertTrue(isEditorBoundaryBackspace(textPrevious, textIncoming))
+
+        val actualDeletion = TextFieldValue("Следующая строк", selection = TextRange(0))
+        assertFalse(isEditorBoundaryBackspace(textPrevious, actualDeletion))
+    }
+    @Test
     fun checkboxMarkerIsZeroWidthAndIndentReservesCheckboxColumn() {
         assertEquals(1, NOTE_CHECKBOX_MARKER_LENGTH)
         assertEquals(NOTE_CHECKBOX_MARKER_LENGTH, NOTE_CHECKBOX_EMPTY.length)

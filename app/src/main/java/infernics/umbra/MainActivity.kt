@@ -1531,6 +1531,11 @@ internal const val NOTE_CHECKBOX_EMPTY = "\u200B"
 internal const val NOTE_CHECKBOX_DONE = "\u200C"
 internal const val NOTE_CHECKBOX_MARKER_LENGTH = 1
 
+internal fun isEditorBoundaryBackspace(previous: TextFieldValue, incoming: TextFieldValue): Boolean =
+    incoming.text == previous.text && previous.selection.start == 0 && previous.selection.end == 0
+
+private const val EDITOR_BLOCK_BOUNDARY = "\u2060" // invisible word-joiner sentinel for IME Backspace
+
 internal data class EditorTypingFormat(
     val bold: Boolean = false,
     val italic: Boolean = false,
@@ -2802,9 +2807,44 @@ private fun NoteEditorScreen(
                                     .then(if (block.type == DocumentBlockType.CHECKLIST) Modifier.heightIn(min = 36.dp) else Modifier),
                                 contentAlignment = Alignment.CenterStart
                             ) {
+                                // Keep an invisible boundary character before every block.
+                                // Android IMEs otherwise send no edit callback when Backspace
+                                // is pressed at offset 0 of a separate BasicTextField. With
+                                // this guard, Backspace deletes the guard and becomes an
+                                // observable value change that can join this block to the one above.
+                                val boundaryValue = remember(value) {
+                                    TextFieldValue(
+                                        buildAnnotatedString {
+                                            append(EDITOR_BLOCK_BOUNDARY)
+                                            append(value.annotatedString)
+                                        },
+                                        selection = TextRange(value.selection.start + 1, value.selection.end + 1),
+                                        composition = value.composition?.let { TextRange(it.start + 1, it.end + 1) }
+                                    )
+                                }
                                 BasicTextField(
-                                    value = value,
-                                    onValueChange = { updateTextFromIme(block, it) },
+                                    value = boundaryValue,
+                                    onValueChange = { incoming ->
+                                        if (incoming.text.startsWith(EDITOR_BLOCK_BOUNDARY)) {
+                                            val stripped = TextFieldValue(
+                                                incoming.annotatedString.subSequence(EDITOR_BLOCK_BOUNDARY.length, incoming.text.length),
+                                                selection = TextRange(
+                                                    (incoming.selection.start - 1).coerceAtLeast(0),
+                                                    (incoming.selection.end - 1).coerceAtLeast(0)
+                                                ),
+                                                composition = incoming.composition?.let {
+                                                    TextRange((it.start - 1).coerceAtLeast(0), (it.end - 1).coerceAtLeast(0))
+                                                }
+                                            )
+                                            updateTextFromIme(block, stripped)
+                                        } else if (isEditorBoundaryBackspace(value, incoming)) {
+                                            // The IME removed only the invisible boundary: this is
+                                            // Backspace at the start of the paragraph, not a no-op.
+                                            mergeWithPreviousBlock(block)
+                                        } else {
+                                            updateTextFromIme(block, incoming)
+                                        }
+                                    },
                                     modifier = Modifier.fillMaxWidth()
                                         .focusRequester(requester)
                                         .onPreviewKeyEvent { event ->
